@@ -1,0 +1,468 @@
+/// Writes scenes as PDF pages: vector shapes, selectable text in subset fonts, and images.
+namespace easel
+
+priv struct FontUse { font: u64, id: u64, glyphs: Map<u32, u32> }
+
+pub struct Pdf {
+    out: std.bytes.Bytes
+    offsets: Vec<u64>
+    pages: Vec<u64>
+    fonts: Vec<FontUse>
+    /// Shared resource entries, by category.
+    xobjects: str
+    shadings: str
+    states: str
+    alphas: Map<u64, u64>
+    count: u64
+    resources: u64
+    page_tree: u64
+}
+
+pub fn Pdf.new() -> Pdf {
+    let p = Pdf {
+        out: std.bytes.Bytes.new(), offsets: [0], pages: [], fonts: [], xobjects: "", shadings: "", states: "",
+        alphas: Map.new(), count: 0, resources: 0, page_tree: 0,
+    }
+    p.out.push_str("%PDF-1.7\n%")
+    p.out.push_bytes([0xe2u8, 0xe3u8, 0xcfu8, 0xd3u8, 0x0au8])
+    p.resources = p.reserve()
+    p.page_tree = p.reserve()
+    p
+}
+
+priv fn Pdf.reserve(mut p: Pdf) -> u64 { p.offsets.push(0); p.offsets.len() - 1 }
+
+priv fn Pdf.object(mut p: Pdf, id: u64, body: str) {
+    p.offsets[id] = p.out.len()
+    p.out.push_str("$id 0 obj\n$body\nendobj\n")
+}
+
+priv fn Pdf.stream(mut p: Pdf, id: u64, dict: str, data: [u8], packed: bool) {
+    p.offsets[id] = p.out.len()
+    let z: Vec<u8> = if packed { data.to_vec() } else { std.compress.deflate.deflate_zlib(data) }
+    p.out.push_str("$id 0 obj\n<<$dict/Length ${z.len()}${if packed { "" } else { "/Filter/FlateDecode" }}>>\nstream\n")
+    p.out.push_bytes(z)
+    p.out.push_str("\nendstream\nendobj\n")
+}
+
+/// Appends a number and a space.
+priv fn put(mut s: str, v: f64) {
+    std.text.push_f64_trimmed(mut s, if v.abs() < 0.00001 { 0.0 } else { v }, 5)
+    s.push(" ")
+}
+
+priv fn put_mat(mut s: str, m: Mat) {
+    put(mut s, m.a)
+    put(mut s, m.b)
+    put(mut s, m.c)
+    put(mut s, m.d)
+    put(mut s, m.e)
+    put(mut s, m.f)
+}
+
+priv fn put_path(mut s: str, p: Path) {
+    let at: u64 = 0
+    for v in p.verbs {
+        let n: u64 = if v == V_CUBIC { 3 } else if v == V_CLOSE { 0 } else { 1 }
+        for i in at..at + n { put(mut s, p.pts[i].x); put(mut s, p.pts[i].y) }
+        at += n
+        s.push(if v == V_MOVE { "m\n" } else if v == V_LINE { "l\n" } else if v == V_CUBIC { "c\n" } else { "h\n" })
+    }
+}
+
+priv fn put_polys(mut s: str, polys: Vec<Poly>) {
+    for p in polys {
+        for i in 0..p.pts.len() { put(mut s, p.pts[i].x); put(mut s, p.pts[i].y); s.push(if i == 0 { "m\n" } else { "l\n" }) }
+        s.push("h\n")
+    }
+}
+
+/// Name of a graphics state with this fill and stroke opacity.
+priv fn Pdf.alpha(mut p: Pdf, a: f64) -> str {
+    let key = (a * 1000.0).round().to_u64()
+    if p.alphas.lookup(key) is .Some(i) { return "/G$i gs " }
+    let i = p.count
+    p.count += 1
+    p.alphas.insert(key, i)
+    let v = ""
+    put(mut v, a)
+    p.states.push("/G$i<</ca $v/CA $v>>")
+    "/G$i gs "
+}
+
+priv fn put_color(mut s: str, c: Color, stroke: bool) {
+    put(mut s, c.r)
+    put(mut s, c.g)
+    put(mut s, c.b)
+    s.push(if stroke { "RG\n" } else { "rg\n" })
+}
+
+/// A shading over 0..1 (or the unit circle). With `alpha`, the stops' opacity as gray.
+priv fn Pdf.shading(mut p: Pdf, stops: Vec<Stop>, radial: bool, alpha: bool) -> u64 {
+    // Sampling keeps premultiplied interpolation and hard stops right with one simple function type.
+    let n: u64 = 256
+    let data = std.bytes.Bytes.new()
+    for i in 0..n {
+        let c = stop_color(stops, i.to_f64() / (n - 1).to_f64())
+        if alpha { data.push_byte((c.a * 255.0 + 0.5).to_u8()) }
+        else {
+            data.push_byte((c.r * 255.0 + 0.5).to_u8())
+            data.push_byte((c.g * 255.0 + 0.5).to_u8())
+            data.push_byte((c.b * 255.0 + 0.5).to_u8())
+        }
+    }
+    let f = p.reserve()
+    p.stream(f, "/FunctionType 0/Domain[0 1]/Range[${if alpha { "0 1" } else { "0 1 0 1 0 1" }}]/Size[$n]/BitsPerSample 8", data, false)
+    let id = p.reserve()
+    let coords = if radial { "/ShadingType 3/Coords[0 0 0 0 0 1]" } else { "/ShadingType 2/Coords[0 0 1 0]" }
+    p.object(id, "<<$coords/ColorSpace/${if alpha { "DeviceGray" } else { "DeviceRGB" }}/Function $f 0 R/Extend[true true]>>")
+    p.shadings.push("/P$id $id 0 R")
+    id
+}
+
+/// Paints a gradient over the current clip.
+priv fn Pdf.gradient(mut p: Pdf, mut s: str, m: Mat, stops: Vec<Stop>, radial: bool) {
+    let clear = false
+    for st in stops { if st.color.a < 0.999 { clear = true } }
+    if clear {
+        let sh = p.shading(stops, radial, true)
+        // Apple's renderer clips a soft mask to the page box run through the matrix in force here, which cuts
+        // the mask off. A huge matrix around `gs`, undone inside the mask and after it, keeps that clip away.
+        let body = "0.0001 0 0 0.0001 5 5 cm "
+        put_mat(mut body, m)
+        body.push("cm /P$sh sh")
+        let form = p.reserve()
+        p.stream(form, "/Type/XObject/Subtype/Form/BBox[-100000 -100000 100000 100000]/Group<</S/Transparency/CS/DeviceGray>>/Resources ${p.resources} 0 R", body, false)
+        let i = p.count
+        p.count += 1
+        p.states.push("/G$i<</SMask<</S/Luminosity/G $form 0 R>>>>")
+        s.push("10000 0 0 10000 -50000 -50000 cm /G$i gs 0.0001 0 0 0.0001 5 5 cm ")
+    }
+    let sh = p.shading(stops, radial, false)
+    put_mat(mut s, m)
+    s.push("cm /P$sh sh\n")
+}
+
+priv fn Pdf.paint(mut p: Pdf, mut s: str, paint: Paint) {
+    match paint {
+        .Linear { m, stops } => p.gradient(mut s, m, stops, false)
+        .Radial { m, stops } => p.gradient(mut s, m, stops, true)
+        .Solid(_) => ()
+    }
+}
+
+priv fn Pdf.font_use(mut p: Pdf, font: u64) -> u64 {
+    for i in 0..p.fonts.len() { if p.fonts[i].font == font { return i } }
+    let id = p.reserve()
+    p.fonts.push(FontUse { font, id, glyphs: Map.new() })
+    p.fonts.len() - 1
+}
+
+priv fn Pdf.text(mut p: Pdf, mut s: str, font: u64, size: f64, y: f64, glyphs: Vec<Glyph>, f: Font) {
+    if glyphs.is_empty() { return }
+    let u = p.font_use(font)
+    s.push("BT /F$font ")
+    put(mut s, size)
+    s.push("Tf 1 0 0 -1 ")
+    put(mut s, glyphs[0].x)
+    put(mut s, y)
+    s.push("Tm [")
+    for g in glyphs {
+        if !p.fonts[u].glyphs.contains(g.g) { p.fonts[u].glyphs.insert(g.g, g.cp) }
+        s.push("<")
+        for shift in [12u32, 8u32, 4u32, 0u32] {
+            let d = (g.g >> shift) & 15
+            put_char(mut s, if d < 10 { d + 48 } else { d + 87 })
+        }
+        s.push(">")
+        // TJ moves back by thousandths of the font size.
+        let adjust = (f.advance(g.g) / f.upem - g.adv / size) * 1000.0
+        if adjust.abs() > 0.01 { put(mut s, adjust) }
+    }
+    s.push("] TJ ET\n")
+}
+
+priv fn Pdf.picture(mut p: Pdf, pic: Picture) -> u64 {
+    let id = p.reserve()
+    let w = pic.img.w
+    let h = pic.img.h
+    p.xobjects.push("/X$id $id 0 R")
+    let head = "/Type/XObject/Subtype/Image/Width $w/Height $h/BitsPerComponent 8"
+    if pic.jpeg is .Some(bytes) {
+        let info: Option<image.Header> = try image.inspect(bytes, image.Caps.default())
+        if info is .Some(i) && i.channels == 3 {
+            p.stream(id, "$head/ColorSpace/DeviceRGB/Filter/DCTDecode", bytes, true)
+            return id
+        }
+    }
+    let rgb = std.bytes.Bytes.with_capacity(w.to_u64() * h.to_u64() * 3)
+    let mask = std.bytes.Bytes.new()
+    let clear = false
+    let px: [u8] = pic.img.pixels
+    for i in 0..px.len() / 4 {
+        rgb.push_byte(px[i * 4])
+        rgb.push_byte(px[i * 4 + 1])
+        rgb.push_byte(px[i * 4 + 2])
+        mask.push_byte(px[i * 4 + 3])
+        if px[i * 4 + 3] != 255 { clear = true }
+    }
+    let extra = ""
+    if clear {
+        let sm = p.reserve()
+        p.stream(sm, "$head/ColorSpace/DeviceGray", mask, false)
+        extra = "/SMask $sm 0 R"
+    }
+    p.stream(id, "$head/ColorSpace/DeviceRGB$extra", rgb, false)
+    id
+}
+
+/// Adds a page showing the scene region that starts at (x, y).
+pub fn Pdf.page(mut p: Pdf, sc: Scene, x: f64, y: f64, w: f64, h: f64, fs: Fonts) {
+    let bufs: Vec<str> = [""]
+    // Each open Push: its opacity, or 1 when it needs no transparency group.
+    let open: Vec<f64> = []
+    let pics: Map<u64, u64> = Map.new()
+    let s = ""
+    put(mut s, 0.75)
+    s.push("0 0 -0.75 ")
+    put(mut s, 0.0 - x * 0.75)
+    put(mut s, (h + y) * 0.75)
+    s.push("cm\n")
+    for op in sc.ops {
+        match op {
+            .Fill { path, paint, evenodd } => {
+                s.push("q ")
+                if paint is .Solid(c) {
+                    if c.a < 0.999 { s.push(p.alpha(c.a)) }
+                    put_color(mut s, c, false)
+                    put_path(mut s, path)
+                    s.push(if evenodd { "f*" } else { "f" })
+                } else {
+                    put_path(mut s, path)
+                    s.push(if evenodd { "W* n " } else { "W n " })
+                    p.paint(mut s, paint)
+                }
+                s.push(" Q\n")
+            }
+            .Stroke { path, style, paint } => {
+                s.push("q ")
+                if paint is .Solid(c) {
+                    if c.a < 0.999 { s.push(p.alpha(c.a)) }
+                    put_color(mut s, c, true)
+                    put(mut s, style.width)
+                    s.push("w ${match style.cap { .Butt => "0", .Round => "1", .Square => "2" }} J ${match style.join { .Miter => "0", .Round => "1", .Bevel => "2" }} j 4 M ")
+                    if !style.dash.is_empty() {
+                        s.push("[")
+                        for d in style.dash { put(mut s, d) }
+                        s.push("] 0 d ")
+                    }
+                    put_path(mut s, path)
+                    s.push("S")
+                } else {
+                    put_polys(mut s, path.stroke(style, Mat {}))
+                    s.push("W n ")
+                    p.paint(mut s, paint)
+                }
+                s.push(" Q\n")
+            }
+            .Text { font, size, y: base, glyphs, paint } => {
+                let f: view Font = fs.loaded[font]
+                s.push("q ")
+                if paint is .Solid(c) {
+                    if c.a < 0.999 { s.push(p.alpha(c.a)) }
+                    put_color(mut s, c, false)
+                    p.text(mut s, font, size, base, glyphs, f)
+                } else {
+                    let k = size / f.upem
+                    let shape = Path.new()
+                    for g in glyphs { f.outline(g.g, Mat { a: k, d: 0.0 - k, e: g.x, f: base }, mut shape) }
+                    s.push("q ")
+                    put_path(mut s, shape)
+                    s.push("W n ")
+                    p.paint(mut s, paint)
+                    // Invisible text on top keeps it selectable.
+                    s.push("Q 3 Tr ")
+                    p.text(mut s, font, size, base, glyphs, f)
+                }
+                s.push("Q\n")
+            }
+            .Picture { src, at } => {
+                let id = match pics.lookup(src) { .Some(i) => i, .None => { let i = p.picture(sc.pictures[src]); pics.insert(src, i); i } }
+                s.push("q ")
+                put_mat(mut s, Mat { a: at.w, d: 0.0 - at.h, e: at.x, f: at.y + at.h })
+                s.push("cm /X$id Do Q\n")
+            }
+            .Shade { hole, radii, shadow } => {
+                let mask = shade_mask(hole, radii, shadow, 2.0)
+                let sm = p.reserve()
+                p.stream(sm, "/Type/XObject/Subtype/Image/Width ${mask.w}/Height ${mask.h}/BitsPerComponent 8/ColorSpace/DeviceGray", mask.a, false)
+                let id = p.reserve()
+                let c = shadow.color
+                let one: Vec<u8> = [(c.r * 255.0 + 0.5).to_u8(), (c.g * 255.0 + 0.5).to_u8(), (c.b * 255.0 + 0.5).to_u8()]
+                p.stream(id, "/Type/XObject/Subtype/Image/Width 1/Height 1/BitsPerComponent 8/ColorSpace/DeviceRGB/SMask $sm 0 R", one, true)
+                p.xobjects.push("/X$id $id 0 R")
+                s.push("q ")
+                if c.a < 0.999 { s.push(p.alpha(c.a)) }
+                put_mat(mut s, Mat { a: mask.at.w, d: 0.0 - mask.at.h, e: mask.at.x, f: mask.at.y + mask.at.h })
+                s.push("cm /X$id Do Q\n")
+            }
+            .Push { m, clip, opacity } => {
+                s.push("q ")
+                if m != (Mat {}) { put_mat(mut s, m); s.push("cm ") }
+                if clip is .Some(c) { put_path(mut s, c); s.push("W n\n") }
+                open.push(opacity)
+                if opacity < 1.0 { bufs.push(std.mem.take(mut s)) }
+            }
+            .Pop => {
+                let o = open.pop() ?? 1.0
+                if o < 1.0 {
+                    let body = std.mem.take(mut s)
+                    s = bufs.pop() ?? ""
+                    let id = p.reserve()
+                    p.stream(id, "/Type/XObject/Subtype/Form/BBox[-100000 -100000 100000 100000]/Group<</S/Transparency/CS/DeviceRGB>>/Resources ${p.resources} 0 R", body, false)
+                    p.xobjects.push("/X$id $id 0 R")
+                    s.push(p.alpha(o))
+                    s.push("/X$id Do ")
+                }
+                s.push("Q\n")
+            }
+        }
+    }
+    let content = p.reserve()
+    p.stream(content, "", s, false)
+    let size = ""
+    put(mut size, w * 0.75)
+    put(mut size, h * 0.75)
+    let id = p.reserve()
+    p.object(id, "<</Type/Page/Parent ${p.page_tree} 0 R/MediaBox[0 0 $size]/Contents $content 0 R/Resources ${p.resources} 0 R/Group<</S/Transparency/CS/DeviceRGB>>>>")
+    p.pages.push(id)
+}
+
+priv fn be32(mut b: std.bytes.Bytes, v: u64) { b.push_u32_be(v.to_u32()) }
+priv fn be16(mut b: std.bytes.Bytes, v: u64) { b.push_u16_be(v.to_u16()) }
+
+/// A TrueType file holding only the outlines in `keep`. Glyph ids do not change.
+priv fn subset(f: Font, keep: Map<u32, u32>) -> std.bytes.Bytes {
+    let want: Vec<bool> = Vec.filled(f.glyphs, false)
+    let todo: Vec<u64> = [0]
+    for g in keep.keys_view() { todo.push(g.to_u64()) }
+    while (try todo.pop()).ok() is .Some(g) {
+        if g >= f.glyphs || want[g] { continue }
+        want[g] = true
+        for part in f.parts(g) { todo.push(part.0) }
+    }
+    let d: [u8] = f.data
+    let glyf = std.bytes.Bytes.new()
+    let loca = std.bytes.Bytes.new()
+    for g in 0..f.glyphs {
+        be32(mut loca, glyf.len())
+        if !want[g] { continue }
+        let (from, to) = f.glyph_range(g)
+        glyf.push_bytes(d[from..to])
+        while glyf.len() % 4 != 0 { glyf.push_byte(0) }
+    }
+    be32(mut loca, glyf.len())
+    let tables: Vec<(str, std.bytes.Bytes)> = []
+    for tag in ["cvt ", "fpgm", "glyf", "head", "hhea", "hmtx", "loca", "maxp", "prep"] {
+        if tag == "glyf" { tables.push(("glyf", glyf.clone())); continue }
+        if tag == "loca" { tables.push(("loca", loca.clone())); continue }
+        if sfnt_table(d, f.base, tag) is .Some(t) {
+            if t.0 + t.1 > d.len() { continue }
+            let b = std.bytes.Bytes.new()
+            b.push_bytes(d[t.0..t.0 + t.1])
+            // Long offsets: indexToLocFormat = 1.
+            if tag == "head" { let v = b.into_vec(); v[50] = 0; v[51] = 1; b = std.bytes.Bytes.from_vec(move v) }
+            tables.push((tag.clone(), b))
+        }
+    }
+    let n = tables.len()
+    let pow: u64 = 8
+    let out = std.bytes.Bytes.new()
+    be32(mut out, 0x10000)
+    be16(mut out, n)
+    be16(mut out, pow * 16)
+    be16(mut out, 3)
+    be16(mut out, n * 16 - pow * 16)
+    let at = 12 + n * 16
+    for t in tables {
+        out.push_str(t.0)
+        let sum: u64 = 0
+        let b: [u8] = t.1
+        for i in 0..(b.len() + 3) / 4 {
+            let word: u64 = 0
+            for k in 0..4 { word = word * 256 + (if i * 4 + k < b.len() { b[i * 4 + k].to_u64() } else { 0 }) }
+            sum = (sum + word) % 0x1_0000_0000
+        }
+        be32(mut out, sum)
+        be32(mut out, at)
+        be32(mut out, b.len())
+        at += (b.len() + 3) / 4 * 4
+    }
+    for t in tables {
+        out.push_bytes(t.1)
+        while out.len() % 4 != 0 { out.push_byte(0) }
+    }
+    out
+}
+
+priv fn hex4(v: u32) -> str {
+    let s = ""
+    for shift in [12u32, 8u32, 4u32, 0u32] { let d = (v >> shift) & 15; put_char(mut s, if d < 10 { d + 48 } else { d + 55 }) }
+    s
+}
+
+priv fn Pdf.write_font(mut p: Pdf, u: FontUse, f: Font) {
+    let k = 1000.0 / f.upem
+    let file = p.reserve()
+    let data = subset(f, u.glyphs)
+    p.stream(file, "/Length1 ${data.len()}", data, false)
+    let name = "EASEL"
+    put_char(mut name, 65 + (u.font % 26).to_u32())
+    name.push("+Font${u.font}")
+    let desc = p.reserve()
+    p.object(desc, "<</Type/FontDescriptor/FontName/$name/Flags 4/FontBBox[-1000 -500 2000 1500]/ItalicAngle 0/Ascent ${(f.ascent * k).round().to_i64()}/Descent ${(f.descent * k).round().to_i64()}/CapHeight 700/StemV 80/FontFile2 $file 0 R>>")
+    let widths = ""
+    let cmap = "/CIDInit /ProcSet findresource begin 12 dict begin begincmap /CMapName /U def /CMapType 2 def 1 begincodespacerange <0000> <FFFF> endcodespacerange\n"
+    for g in u.glyphs.keys_view() {
+        widths.push("$g[")
+        put(mut widths, f.advance(g) * k)
+        widths.push("]")
+        let cp = u.glyphs.lookup(g) ?? 32
+        let hex = if cp < 0x10000 { hex4(cp) } else { "${hex4(0xd800 + ((cp - 0x10000) >> 10))}${hex4(0xdc00 + ((cp - 0x10000) & 1023))}" }
+        cmap.push("1 beginbfchar <${hex4(g)}> <$hex> endbfchar\n")
+    }
+    cmap.push("endcmap CMapName currentdict /CMap defineresource pop end end")
+    let uni = p.reserve()
+    p.stream(uni, "", cmap, false)
+    let cid = p.reserve()
+    p.object(cid, "<</Type/Font/Subtype/CIDFontType2/BaseFont/$name/CIDSystemInfo<</Registry(Adobe)/Ordering(Identity)/Supplement 0>>/FontDescriptor $desc 0 R/CIDToGIDMap/Identity/W[$widths]>>")
+    p.object(u.id, "<</Type/Font/Subtype/Type0/BaseFont/$name/Encoding/Identity-H/DescendantFonts[$cid 0 R]/ToUnicode $uni 0 R>>")
+}
+
+pub fn Pdf.finish(move p: Pdf, title: str, fs: Fonts) -> Vec<u8> {
+    let fonts = ""
+    let uses = std.mem.take(mut p.fonts)
+    for u in uses {
+        p.write_font(u, fs.loaded[u.font])
+        fonts.push("/F${u.font} ${u.id} 0 R")
+    }
+    p.object(p.resources, "<</Font<<$fonts>>/XObject<<${p.xobjects}>>/Shading<<${p.shadings}>>/ExtGState<<${p.states}>>>>")
+    let kids = ""
+    for k in p.pages { kids.push("$k 0 R ") }
+    p.object(p.page_tree, "<</Type/Pages/Kids[$kids]/Count ${p.pages.len()}>>")
+    let root = p.reserve()
+    p.object(root, "<</Type/Catalog/Pages ${p.page_tree} 0 R>>")
+    let info = p.reserve()
+    let utf16 = "FEFF"
+    for c in title.chars() { if c < 0x10000 { utf16.push(hex4(c)) } }
+    p.object(info, "<</Title<$utf16>/Producer(Easel)>>")
+    let xref = p.out.len()
+    p.out.push_str("xref\n0 ${p.offsets.len()}\n0000000000 65535 f \n")
+    for i in 1..p.offsets.len() {
+        let n = "${p.offsets[i]}"
+        for _ in n.len()..10 { p.out.push_byte('0') }
+        p.out.push_str("$n 00000 n \n")
+    }
+    p.out.push_str("trailer\n<</Size ${p.offsets.len()}/Root $root 0 R/Info $info 0 R>>\nstartxref\n$xref\n%%EOF\n")
+    p.out.into_vec()
+}

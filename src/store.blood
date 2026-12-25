@@ -1,0 +1,181 @@
+/// Canvases on disk. Every edit locks the canvas, reads it, and writes it back with a history entry,
+/// so any number of agents and CLI calls can work on it at once.
+namespace easel
+
+const KEEP: u64 = 200
+
+pub struct Place { dir: str, name: str }
+
+pub struct Entry { id: str, name: str, path: str, modified: std.time.Timestamp }
+
+priv fn bad(message: str) -> EditError { EditError { message: message.clone() } }
+
+/// `$EASEL_HOME`, or `~/Documents/Easel`.
+pub fn home_dir() -> str needs { std.sys.Env } {
+    if std.sys.Env.var_non_empty("EASEL_HOME") is .Some(h) { return h }
+    std.path.join(std.sys.Env.var("HOME") ?? ".", "Documents/Easel")
+}
+
+pub fn slug(name: str) -> str {
+    let out = ""
+    let dash = false
+    for c in std.text.lower(name).chars() {
+        let word = c >= 'a' && c <= 'z' || c >= '0' && c <= '9' || c > 127
+        if word {
+            if dash && !out.is_empty() { out.push("-") }
+            put_char(mut out, c)
+        }
+        dash = !word
+    }
+    if out.is_empty() { "canvas" } else { out }
+}
+
+pub fn place(home: str, canvas: str) -> Place needs { std.sys.Fs } fails { EditError } {
+    let id = slug(canvas)
+    let dir = std.path.join(home, id)
+    if !(std.sys.Fs.exists(std.path.join(dir, "canvas.json")) ?? false) {
+        fail bad("no canvas \"$canvas\"; list_canvases shows them and create_canvas makes one")
+    }
+    Place { dir, name: id }
+}
+
+pub fn list_canvases(home: str) -> Vec<Entry> needs { std.sys.Fs } {
+    let out: Vec<Entry> = []
+    for e in std.sys.Fs.list(home) ?? [] {
+        let dir = std.path.join(home, e.name)
+        let file = std.path.join(dir, "canvas.json")
+        let st: Option<std.sys.Stat> = try std.sys.Fs.stat(file)
+        if st is .Some(s) {
+            let d: Option<Doc> = try read_doc(file)
+            if d is .Some(doc) { out.push(Entry { id: e.name.clone(), name: doc.name.clone(), path: dir, modified: s.modified }) }
+        }
+    }
+    out.sort_by { a, b => b.modified.cmp(a.modified) }
+    out
+}
+
+priv fn read_doc(file: str) -> Doc needs { std.sys.Fs } fails { EditError } {
+    try {
+        std.json.decode<Doc>(std.sys.Fs.read_text(file)?)?
+    } catch {
+        std.sys.IoError { .. } => fail bad("cannot read $file"),
+        std.Malformed { .. } => fail bad("$file is not UTF-8"),
+        std.json.Bad { at, .. } => fail bad("$file is damaged near byte $at; undo restores the previous version"),
+    }
+}
+
+priv fn write_file(file: str, bytes: [u8]) needs { std.sys.Fs } fails { EditError } {
+    std.sys.Fs.write_atomic(file, bytes) catch { std.sys.IoError { .. } => fail bad("cannot write $file") }
+}
+
+pub fn make_dir(dir: str) needs { std.sys.Fs } fails { EditError } {
+    std.sys.Fs.make_dir_all(dir) catch { std.sys.IoError { .. } => fail bad("cannot create $dir") }
+}
+
+pub fn create_canvas(home: str, name: str) -> Place needs { std.sys.Fs } fails { EditError } {
+    if name.trim().is_empty() { fail bad("a canvas needs a name") }
+    let id = slug(name)
+    let dir = std.path.join(home, id)
+    if std.sys.Fs.exists(std.path.join(dir, "canvas.json")) ?? false { fail bad("canvas \"$id\" already exists") }
+    make_dir(std.path.join(dir, "history"))?
+    make_dir(std.path.join(dir, "assets"))?
+    let p = Place { dir, name: id }
+    p.lock_and { => p.commit(Doc.new(name.trim()))? }?
+    p
+}
+
+pub fn Place.load(p: Place) -> Doc needs { std.sys.Fs } fails { EditError } { read_doc(std.path.join(p.dir, "canvas.json"))? }
+
+priv fn Place.head(p: Place) -> u64 needs { std.sys.Fs } {
+    let t = std.sys.Fs.read_text(std.path.join(p.dir, "history/head")) ?? "0"
+    std.num.parse_u64(t.trim()) ?? 0
+}
+
+priv fn Place.step(p: Place, n: u64) -> str { std.path.join(p.dir, "history/$n.json") }
+
+/// Writes `d` as the current state and a new history entry. Hold the lock.
+pub fn Place.commit(p: Place, d: Doc) needs { std.sys.Fs } fails { EditError } {
+    let text = std.json.encode(d)
+    let at = p.head() + 1
+    // A new edit drops whatever could have been redone.
+    let k = at
+    while std.sys.Fs.exists(p.step(k)) ?? false { let _ = try std.sys.Fs.remove(p.step(k)); k += 1 }
+    write_file(p.step(at), text)?
+    write_file(std.path.join(p.dir, "canvas.json"), text)?
+    write_file(std.path.join(p.dir, "history/head"), "$at")?
+    if at > KEEP { let _ = try std.sys.Fs.remove(p.step(at - KEEP)) }
+}
+
+/// Moves through history: back one step, or forward one.
+pub fn Place.travel(p: Place, back: bool) needs { std.sys.Fs } fails { EditError } {
+    let at = p.head()
+    let to = if back { umax(at, 1) - 1 } else { at + 1 }
+    if to == 0 || !(std.sys.Fs.exists(p.step(to)) ?? false) { fail bad(if back { "nothing to undo" } else { "nothing to redo" }) }
+    let d = read_doc(p.step(to))?
+    write_file(std.path.join(p.dir, "canvas.json"), std.json.encode(d))?
+    write_file(std.path.join(p.dir, "history/head"), "$to")?
+}
+
+/// Runs `f` while holding the canvas's lock.
+pub fn Place.lock_and<R>(p: Place, f: () -> R fails E) -> R needs { std.sys.Fs } fails { EditError, E } {
+    let file = std.path.join(p.dir, ".lock")
+    let fd = std.sys.Fs.open(file, .ReadWriteCreate) catch { std.sys.IoError { .. } => fail bad("cannot open $file") }
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.lock(fd, .Exclusive) catch { std.sys.IoError { .. } => fail bad("cannot lock $file") }
+    f()?
+}
+
+/// Copies an image into the canvas so the design survives the original moving. Returns its new source.
+pub fn Place.adopt(p: Place, src: str) -> str needs { std.sys.Fs } fails { EditError } {
+    if src.is_empty() || src.starts_with("assets/") { return src.clone() }
+    if src.starts_with("http://") || src.starts_with("https://") { fail bad("cannot fetch $src; download it and use the file path") }
+    let bytes: Vec<u8> = []
+    let base = "image"
+    if src.starts_with("data:") {
+        let at = src.find("base64,") ?? src.len()
+        if at == src.len() { fail bad("data: images must be base64") }
+        bytes = std.enc.base64_decode_vec(src[at + 7..].clone().trim(), .Standard) catch { std.Malformed { .. } => fail bad("bad base64 in a data: image") }
+    } else {
+        let file = src.replace("file://", "")
+        if !file.starts_with("/") { fail bad("image paths must be absolute: $src") }
+        bytes = std.sys.Fs.read(file) catch { std.sys.IoError { .. } => fail bad("cannot read image $file") }
+        base = file[(file.rfind("/") ?? 0) + 1..].clone()
+        base = slug(base[..base.rfind(".") ?? base.len()].clone())
+    }
+    let info = image.inspect(bytes, image.Caps.default()) catch { _ => fail bad("not an image Easel can read (PNG, JPEG, WebP, GIF, BMP): ${clip_text(src, 80)}") }
+    let ext = match info.format { .Png => "png", .Jpeg => "jpg", .Gif => "gif", .Webp => "webp", .Bmp => "bmp", .Qoi => "qoi", .Ppm => "ppm" }
+    let n: u64 = 0
+    loop {
+        let rel = if n == 0 { "assets/$base.$ext" } else { "assets/$base-$n.$ext" }
+        let file = std.path.join(p.dir, rel)
+        if std.sys.Fs.exists(file) ?? false {
+            let same = (std.sys.Fs.read(file) ?? []) == bytes
+            if same { return rel }
+            n += 1
+            continue
+        }
+        write_file(file, bytes)?
+        return rel
+    }
+}
+
+test "commit, undo, redo, and a new edit drops redo" {
+    provide { std.sys.Host } {
+        let t = std.test.TempDir.with_prefix("easel")?
+        defer std.test.TempDir.close_quiet(move t)
+        let home = t.path()
+        let p = create_canvas(home, "My App!")?
+        assert p.name == "my-app"
+        let d = p.load()?
+        let _ = d.import_html("<p>one</p>", 0, [])?
+        p.commit(d)?
+        p.travel(true)?
+        assert p.load()?.nodes.len() == 1
+        assert (try p.travel(true)) is .Err(_)
+        p.travel(false)?
+        assert p.load()?.nodes.len() == 2
+        p.travel(true)?
+        p.commit(d)?
+        assert (try p.travel(false)) is .Err(_)
+    }
+}

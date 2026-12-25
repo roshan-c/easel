@@ -1,0 +1,157 @@
+/// `easel mcp` serves the tools over stdio; every tool is also a command.
+namespace easel
+
+const VERSION: str = "0.1.0"
+
+const USAGE: str = """
+    easel: an infinite canvas for agents
+
+      easel mcp                      serve the tools over MCP (stdio)
+      easel list                     list canvases
+      easel export CANVAS FILE       export every artboard; the extension picks png, jpg, webp, svg, pdf or html
+      easel export CANVAS FILE NODE  export one node
+      easel tools                    list the tools
+      easel call TOOL [JSON]         run any tool; an image reply is written to easel.png
+
+    Canvases live in ~/Documents/Easel, or $$EASEL_HOME.
+    Fonts are found through $$EASEL_FONTS, then ~/.easel/fonts, then ./fonts.
+
+    """
+
+priv fn open_fonts() -> Fonts needs { std.sys.Fs, std.sys.Env } fails { EditError } {
+    let home = std.sys.Env.var("HOME") ?? "."
+    let extra: Vec<str> = [
+        std.path.join(home, ".easel/fonts/extra"), std.path.join(home, "Library/Fonts"), "/Library/Fonts",
+        "/System/Library/Fonts", "/System/Library/Fonts/Supplemental", std.path.join(home, ".local/share/fonts"),
+        "/usr/share/fonts/truetype/dejavu", "/usr/share/fonts/truetype/liberation", "/usr/share/fonts/truetype/noto", "/usr/share/fonts/TTF",
+    ]
+    let dirs: Vec<str> = []
+    if std.sys.Env.var_non_empty("EASEL_FONTS") is .Some(d) { dirs.push(d) }
+    dirs.push(std.path.join(home, ".easel/fonts"))
+    dirs.push("fonts")
+    for dir in dirs {
+        if std.sys.Fs.exists(std.path.join(dir, "Inter-Regular.ttf")) ?? false {
+            let got: Option<Fonts> = try Fonts.open(dir, extra)
+            if got is .Some(f) { return f.clone() }
+        }
+    }
+    fail EditError { message: "cannot find the bundled Inter fonts; run ./install.sh or set EASEL_FONTS" }
+}
+
+priv fn send(mut session: mcp.Session) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    for m in session.take_outbound() {
+        let line = std.bytes.Bytes.new()
+        line.push_bytes(m.bytes)
+        line.push_byte('\n')
+        std.sys.Stdio.write_out(line)?
+    }
+}
+
+priv fn answer(call: mcp.Tool.Call, home: str, mut fs: Fonts) -> mcp.Tool.Result needs { std.tasks.Tasks, std.sys.Fs } {
+    let raw = if call.arguments_raw.trim().is_empty() { "{}" } else { call.arguments_raw.clone() }
+    try {
+        let r = call_tool(call.name, std.json.Value.parse(raw)?, home, mut fs)?
+        let content: Vec<mcp.Content> = []
+        if r.png is .Some(b) { content.push(.Image { data_base64: std.enc.base64_str(b, .Standard), mime_type: "image/png" }) }
+        content.push(.Text(r.text.clone()))
+        mcp.Tool.Result { content }
+    } catch {
+        EditError { message } => mcp.Tool.Result.error(message.clone()),
+        std.json.Bad { .. } => mcp.Tool.Result.error("arguments are not valid JSON"),
+    }
+}
+
+priv fn serve(home: str, mut fs: Fonts) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Stdio } fails { mcp.Error, std.sys.IoError } {
+    let tools: Vec<mcp.Tool> = []
+    for t in tool_specs() {
+        let tool = mcp.Tool.new(t.name.clone(), t.about.clone(), mcp.Schema.parse(t.schema)?)
+        tools.push(tool.with_annotations(mcp.Tool.Annotations { read_only_hint: .Some(t.read_only), destructive_hint: .Some(false) }))
+    }
+    let config = mcp.Session.Config { instructions: .Some(INSTRUCTIONS.clone()), max_message_bytes: 64 * 1024 * 1024, ..mcp.Session.Config.new("easel", VERSION.clone()) }
+    let session = mcp.Session.new(move config, mcp.Catalog.new(mcp.Catalog.Spec { tools })?)?
+    let framer = mcp.LineFramer.new(session.max_message_bytes())?
+    let line = std.bytes.Bytes.new()
+    let chunk = std.bytes.Bytes.new()
+    let done = false
+    while !done {
+        chunk.clear()
+        if std.sys.Stdio.read_in(mut chunk)? == 0 {
+            // ends a last message that came without a newline
+            chunk.push_byte('\n')
+            done = true
+        }
+        let at: u64 = 0
+        while at < chunk.len() {
+            match framer.feed(chunk.view_range(at, chunk.len()), mut line) {
+                .Line(used) => {
+                    at += used
+                    if session.feed(line.view_of()) is .Some(event) && event is .CallTool(call) {
+                        send(mut session)?
+                        let _ = session.reply_tool(call.id, answer(call, home, mut fs))
+                    }
+                }
+                .TooLong(used) => { at += used; session.reject_oversized() }
+                .NeedMore => { break }
+            }
+            send(mut session)?
+        }
+    }
+}
+
+priv fn object(pairs: [(str, str)]) -> std.json.Value {
+    let o = std.json.object()
+    for p in pairs { o.push(p.0, .Str(p.1.clone())) }
+    std.json.ObjectBuilder.finish(move o)
+}
+
+priv fn absolute(path: str) -> str needs { std.sys.Env } {
+    if path.starts_with("/") { path.clone() } else { std.path.join(std.sys.Env.var("PWD") ?? "/", path) }
+}
+
+priv fn run(args: Vec<str>) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Stdio, std.sys.Env } fails { EditError, std.sys.IoError, std.json.Bad, mcp.Error } {
+    let home = home_dir()
+    let cmd = if args.is_empty() { "help" } else { args[0].clone() }
+    if cmd == "mcp" { let fs = open_fonts()?; serve(home, mut fs)?; return }
+    if cmd == "tools" {
+        for t in tool_specs() { std.sys.Stdio.write_out("${t.name}: ${t.about}\n")? }
+        return
+    }
+    if cmd == "--version" || cmd == "version" { std.sys.Stdio.write_out("easel $VERSION\n")?; return }
+    if cmd == "list" {
+        let fs = open_fonts()?
+        std.sys.Stdio.write_out(call_tool("list_canvases", .Null, home, mut fs)?.text)?
+        return
+    }
+    if cmd == "export" && args.len() >= 3 {
+        let fs = open_fonts()?
+        let ext = args[2][(std.text.rfind(args[2], ".") ?? 0) + 1..].clone()
+        let pairs: Vec<(str, str)> = [("canvas", args[1].clone()), ("path", absolute(args[2])), ("format", ext)]
+        if args.len() > 3 { pairs.push(("nodes", args[3].clone())) }
+        std.sys.Stdio.write_out(call_tool("export", object(pairs), home, mut fs)?.text)?
+        return
+    }
+    if cmd == "call" && args.len() >= 2 {
+        let fs = open_fonts()?
+        let r = call_tool(args[1], std.json.Value.parse(if args.len() > 2 { args[2].clone() } else { "{}" })?, home, mut fs)?
+        std.sys.Stdio.write_out(r.text)?
+        if r.png is .Some(b) {
+            write_file(absolute("easel.png"), b)?
+            std.sys.Stdio.write_out(" easel.png\n")?
+        }
+        return
+    }
+    std.sys.Stdio.write_out(USAGE)?
+    if cmd != "help" && cmd != "--help" && cmd != "-h" { fail EditError { message: "unknown command: ${std.text.join(args, " ")}" } }
+}
+
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } {
+    try {
+        provide { std.tasks.PoolTasks } { run(std.os.args())? }
+        0
+    } catch {
+        EditError { message } => { std.sys.Stdio.eprintln("easel: $message"); 1 }
+        std.sys.IoError { kind, path } => { std.sys.Stdio.eprintln("easel: $path: ${kind.message()}"); 1 }
+        std.json.Bad { at, .. } => { std.sys.Stdio.eprintln("easel: bad JSON at byte $at"); 1 }
+        mcp.Error { message, .. } => { std.sys.Stdio.eprintln("easel: $message"); 1 }
+    }
+}

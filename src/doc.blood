@@ -1,0 +1,657 @@
+/// The canvas: a tree of nodes with CSS styles, built from HTML and written back to it.
+namespace easel
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum Kind { Frame, Text, Image, Svg }
+
+/// A stretch of text with its own inline styles. Line breaks are "\n".
+@derive(Eq, Show, std.Json)
+pub struct Run { text: str, @std.Json(omit_empty: true) styles: Vec<Prop> = [], @std.Json(omit_empty: true) classes: Vec<str> = [] }
+
+@derive(Eq, Show, std.Json)
+pub struct Node {
+    id: u64
+    parent: u64 = 0
+    kind: Kind = .Frame
+    tag: str = "div"
+    @std.Json(omit_empty: true) name: str = ""
+    @std.Json(omit_empty: true) styles: Vec<Prop> = []
+    @std.Json(omit_empty: true) runs: Vec<Run> = []
+    /// Image path, or the source of an `<svg>`.
+    @std.Json(omit_empty: true) src: str = ""
+    @std.Json(omit_empty: true) kids: Vec<u64> = []
+    @std.Json(omit_empty: true) classes: Vec<str> = []
+    /// Set on a component's original: the component's name.
+    @std.Json(omit_empty: true) component: str = ""
+    /// Set on a copy: the component it copies, and the values it changes.
+    @std.Json(omit_empty: true) of: str = ""
+    @std.Json(omit_empty: true) args: Vec<Prop> = []
+    /// Set on a part of a component that copies can change.
+    @std.Json(omit_empty: true) prop: str = ""
+}
+
+/// `nodes[i].id == i`. Node 0 is the canvas. A deleted node has `parent == GONE`.
+/// A component whose original was deleted from its artboard keeps it as a child of node 0 that is not in `kids`.
+@derive(Eq, Show, std.Json)
+pub struct Doc { version: u64 = 1, name: str, nodes: Vec<Node>, @std.Json(omit_empty: true) vars: Vec<Prop> = [], @std.Json(omit_empty: true) classes: Vec<Class> = [] }
+
+pub const GONE: u64 = 1_000_000_000
+
+pub struct EditError { message: str }
+
+pub fn Doc.new(name: str) -> Doc {
+    Doc { name: name.clone(), nodes: [Node { id: 0, parent: GONE, tag: "canvas", name: "canvas" }] }
+}
+
+pub fn Doc.exists(d: Doc, id: u64) -> bool { id == 0 || id < d.nodes.len() && d.nodes[id].parent != GONE }
+
+/// Reads "n12", "12", or "root".
+pub fn Doc.find(d: Doc, id: str) -> u64 fails { EditError } {
+    let t = id.trim()
+    if t == "root" || t == "canvas" || t == "n0" { return 0 }
+    let digits = if t.starts_with("n") { t[1..].clone() } else { t.clone() }
+    let n = std.num.parse_u64(digits) ?? GONE
+    if n == GONE || !d.exists(n) { fail EditError { message: "no node \"$t\" on this canvas; get_tree lists the ids" } }
+    n
+}
+
+pub fn Doc.add(mut d: Doc, move n: Node, parent: u64, at: u64) -> u64 {
+    let id = d.nodes.len()
+    n.id = id
+    n.parent = parent
+    d.nodes.push(move n)
+    let _ = try d.nodes[parent].kids.insert(umin(at, d.nodes[parent].kids.len()), id)
+    id
+}
+
+pub fn Doc.detach(mut d: Doc, id: u64) {
+    let p = d.nodes[id].parent
+    if p != GONE { d.nodes[p].kids.retain { k => k != id } }
+}
+
+/// Deletes a subtree. Originals that still have copies elsewhere are kept off the artboards; returns them.
+pub fn Doc.remove(mut d: Doc, id: u64) -> Vec<u64> {
+    let kept: Vec<u64> = []
+    while d.needed(id, id) is .Some(m) {
+        d.detach(m)
+        d.nodes[m].parent = 0
+        kept.push(m)
+        if m == id { return kept }
+    }
+    d.detach(id)
+    let todo: Vec<u64> = [id]
+    while (try todo.pop()).ok() is .Some(i) {
+        for k in d.nodes[i].kids { todo.push(k) }
+        d.nodes[i] = Node { id: i, parent: GONE, tag: "" }
+    }
+    kept
+}
+
+/// The outermost original in `id` that has a copy outside `top`.
+priv fn Doc.needed(d: Doc, id: u64, top: u64) -> Option<u64> {
+    let name = d.nodes[id].component.clone()
+    if !name.is_empty() { for c in d.copies(name) { if !d.inside(c, top) { return .Some(id) } } }
+    for k in d.nodes[id].kids { if d.needed(k, top) is .Some(m) { return .Some(m) } }
+    .None
+}
+
+/// Is `id` equal to `of`, or inside it?
+pub fn Doc.inside(d: Doc, id: u64, of: u64) -> bool {
+    let i = id
+    while i != GONE {
+        if i == of { return true }
+        i = d.nodes[i].parent
+    }
+    false
+}
+
+/// The top-level artboard holding `id`.
+pub fn Doc.artboard(d: Doc, id: u64) -> u64 {
+    let i = id
+    while i != 0 && d.nodes[i].parent != 0 { i = d.nodes[i].parent }
+    i
+}
+
+/// Copies a subtree. An original is copied as a linked copy of its component.
+pub fn Doc.duplicate(mut d: Doc, id: u64, parent: u64, at: u64) -> u64 {
+    if !d.nodes[id].component.is_empty() {
+        return d.add(Node { id: 0, tag: "component", of: d.nodes[id].component.clone() }, parent, at)
+    }
+    let src = d.nodes[id].clone()
+    let kids = std.mem.take(mut src.kids)
+    let new = d.add(move src, parent, at)
+    for i in 0..kids.len() { let _ = d.duplicate(kids[i], new, i) }
+    new
+}
+
+pub fn Node.text(n: Node) -> str {
+    let out = ""
+    for r in n.runs { out.push(r.text) }
+    out
+}
+
+pub fn Node.label(n: Node) -> str {
+    if !n.name.is_empty() { return n.name.clone() }
+    if n.kind is .Text { return clip_text(n.text().replace("\n", " "), 40) }
+    if !n.of.is_empty() { return n.of.clone() }
+    n.tag.clone()
+}
+
+pub fn clip_text(s: str, max: u64) -> str {
+    if s.len() <= max { return s.clone() }
+    let cut = s.floor_char_boundary(max)
+    "${s[..cut]}…"
+}
+
+// ---------------------------------------------------------------- HTML in
+
+priv fn is_inline_tag(t: str) -> bool {
+    t.is_empty() || t == "span" || t == "b" || t == "strong" || t == "i" || t == "em" || t == "u" || t == "s" || t == "a"
+        || t == "br" || t == "code" || t == "small" || t == "label" || t == "mark" || t == "del" || t == "sub" || t == "sup"
+        || t == "time" || t == "abbr" || t == "kbd" || t == "tspan"
+}
+
+/// Styles that make an inline element a box of its own.
+priv fn has_box(styles: Vec<Prop>) -> bool {
+    for p in styles {
+        let n = p.name.clone()
+        if n == "display" && p.value != "inline" { return true }
+        if n.starts_with("padding") || n.starts_with("border") || n == "width" || n == "height" || n == "position"
+            || n == "background" || n == "background-color" || n == "transform" || n.starts_with("margin") { return true }
+    }
+    false
+}
+
+/// What a browser's stylesheet would give the tag, minus margins.
+priv fn tag_styles(tag: str) -> str {
+    if tag == "h1" { "font-size:32px;font-weight:700" }
+    else if tag == "h2" { "font-size:24px;font-weight:700" }
+    else if tag == "h3" { "font-size:20px;font-weight:600" }
+    else if tag == "h4" { "font-size:16px;font-weight:600" }
+    else if tag == "h5" || tag == "h6" { "font-size:14px;font-weight:600" }
+    else if tag == "b" || tag == "strong" { "font-weight:700" }
+    else if tag == "th" { "font-weight:600" }
+    else if tag == "i" || tag == "em" { "font-style:italic" }
+    else if tag == "u" { "text-decoration:underline" }
+    else if tag == "s" || tag == "del" { "text-decoration:line-through" }
+    else if tag == "small" { "font-size:13px" }
+    else if tag == "code" || tag == "kbd" { "font-family:monospace" }
+    else if tag == "pre" { "font-family:monospace;white-space:pre" }
+    else if tag == "button" { "text-align:center" }
+    else if tag == "hr" { "height:1px;background:#e5e7eb" }
+    else { "" }
+}
+
+pub struct Importer {
+    els: Vec<El>
+    /// Things the parser dropped, for the agent to read.
+    notes: Set<str>
+    sheet: Vec<Class>
+    /// Nodes that this HTML replaces. A component original among them can be redefined.
+    doomed: Vec<u64>
+}
+
+priv fn el_classes(e: El) -> Vec<str> { split_classes(e.attr("class") ?? e.attr("className") ?? "") }
+
+/// What the element's classes and `style` set.
+priv fn Importer.own(im: Importer, i: u64) -> Vec<Prop> {
+    let out = class_styles(im.sheet, el_classes(im.els[i]))
+    for p in parse_inline(im.els[i].attr("style") ?? "") { set_prop(mut out, p.name, p.value) }
+    out
+}
+
+/// The same with the tag's defaults underneath.
+priv fn Importer.all(im: Importer, i: u64) -> Vec<Prop> {
+    let out = parse_inline(tag_styles(im.els[i].tag))
+    for p in im.own(i) { set_prop(mut out, p.name, p.value) }
+    out
+}
+
+priv fn note_attrs(mut im: Importer, i: u64) {
+    for c in el_classes(im.els[i]) {
+        let known = false
+        for k in im.sheet { if k.name == c { known = true } }
+        if !known { let _ = im.notes.insert("class \"$c\" is not defined yet; set_styles defines it") }
+    }
+    let t = im.els[i].tag.clone()
+    if t == "style" { let _ = im.notes.insert("<style> is ignored; use set_styles") }
+    if t == "script" || t == "link" { let _ = im.notes.insert("<$t> is ignored") }
+}
+
+/// Is element `i` plain inline text all the way down?
+priv fn is_inline(im: Importer, i: u64) -> bool {
+    if !is_inline_tag(im.els[i].tag) { return false }
+    if !im.els[i].tag.is_empty() && has_box(im.own(i)) { return false }
+    for k in im.els[i].kids { if !is_inline(im, k) { return false } }
+    true
+}
+
+priv fn collect_runs(mut im: Importer, i: u64, base: Vec<Prop>, classes: Vec<str>, mut out: Vec<Run>) {
+    let tag = im.els[i].tag.clone()
+    if tag.is_empty() { out.push(Run { text: im.els[i].text.clone(), styles: base.clone(), classes: classes.clone() }); return }
+    if tag == "br" { out.push(Run { text: "\n", styles: base.clone(), classes: classes.clone() }); return }
+    note_attrs(mut im, i)
+    let st = base.clone()
+    for p in parse_inline(tag_styles(tag)) { set_prop(mut st, p.name, p.value) }
+    // Runs are flat, so an inner class has to clear what outer elements set inline.
+    let names = classes.clone()
+    let mine = el_classes(im.els[i])
+    for p in class_styles(im.sheet, mine) { st.retain { q => q.name != p.name } }
+    for c in mine { if !names.contains(c) { names.push(c.clone()) } }
+    for p in parse_inline(im.els[i].attr("style") ?? "") { set_prop(mut st, p.name, p.value) }
+    for k in im.els[i].kids.clone() { collect_runs(mut im, k, st, names, mut out) }
+}
+
+/// Collapses white space as CSS does, unless `pre`. "\n" from `<br>` is a run of its own and survives.
+priv fn tidy_runs(move runs: Vec<Run>, pre: bool) -> Vec<Run> {
+    let out: Vec<Run> = []
+    let space = true
+    for r in runs {
+        if pre || r.text == "\n" && !out.is_empty() {
+            space = true
+            out.push(r.clone())
+            continue
+        }
+        let t = ""
+        for c in r.text.chars() {
+            if c == ' ' || c == '\n' || c == '\t' || c == '\r' {
+                if !space { t.push(" ") }
+                space = true
+            } else { put_char(mut t, c); space = false }
+        }
+        if !t.is_empty() { out.push(Run { text: move t, styles: r.styles.clone(), classes: r.classes.clone() }) }
+    }
+    if !pre {
+        while !out.is_empty() {
+            let i = out.len() - 1
+            let t = out[i].text.clone()
+            if t == "\n" || !t.ends_with(" ") { break }
+            if t == " " { out.truncate(i) } else { out[i].text = t[..t.len() - 1].clone(); break }
+        }
+    }
+    // Merge neighbours that look the same.
+    let merged: Vec<Run> = []
+    for r in out {
+        let n = merged.len()
+        if n > 0 && merged[n - 1].styles == r.styles && merged[n - 1].classes == r.classes { merged[n - 1].text.push(r.text) } else { merged.push(r.clone()) }
+    }
+    merged
+}
+
+priv fn is_flexy(st: Vec<Prop>) -> bool {
+    let v = get_prop(st, "display") ?? ""
+    v.contains("flex") || v.contains("grid")
+}
+
+priv fn text_node(mut im: Importer, mut d: Doc, group: Vec<u64>, parent: u64, pre: bool) -> Option<u64> {
+    let runs: Vec<Run> = []
+    for k in group { collect_runs(mut im, k, [], [], mut runs) }
+    let tidy = tidy_runs(move runs, pre)
+    if tidy.is_empty() { return .None }
+    .Some(d.add(Node { id: 0, kind: .Text, tag: "span", runs: move tidy }, parent, GONE))
+}
+
+/// Imports the children of element `i` under node `parent`.
+priv fn import_kids(mut im: Importer, mut d: Doc, i: u64, parent: u64, flexy: bool, pre: bool) fails { EditError } {
+    let kids = im.els[i].kids.clone()
+    let group: Vec<u64> = []
+    for n in 0..kids.len() {
+        let k = kids[n]
+        if is_inline(im, k) && (!flexy || im.els[k].tag.is_empty()) {
+            group.push(k)
+            continue
+        }
+        let _ = text_node(mut im, mut d, group, parent, pre)
+        group.clear()
+        if import_el(mut im, mut d, k, parent)? is .Some(id) && !flexy {
+            // A pill or button in block flow hugs its content.
+            let t = d.nodes[id].tag.clone()
+            if (is_inline_tag(t) || t == "button" || t == "input") && get_prop(d.nodes[id].styles, "display").is_none() && get_prop(im.own(k), "display").is_none() { set_prop(mut d.nodes[id].styles, "display", "inline-block") }
+        }
+    }
+    let _ = text_node(mut im, mut d, group, parent, pre)
+}
+
+/// Does block element `i` mix text or boxes on one line, such as an icon next to a word?
+priv fn is_mixed_line(im: Importer, i: u64) -> bool {
+    let boxes: u64 = 0
+    let texts: u64 = 0
+    for k in im.els[i].kids {
+        let t = im.els[k].tag.clone()
+        if is_inline(im, k) {
+            if !t.is_empty() || !im.els[k].text.trim().is_empty() { texts += 1 }
+        } else if is_inline_tag(t) || t == "svg" || t == "img" || t == "button" || t == "input"
+            || (get_prop(im.own(k), "display") ?? "").starts_with("inline") { boxes += 1 }
+        else { return false }
+    }
+    boxes > 0 && boxes + texts > 1
+}
+
+pub fn check_component(name: str) fails { EditError } {
+    if !is_ident(name, true) { fail EditError { message: "component names look like BookRow, not \"$name\"" } }
+}
+
+pub fn check_prop(name: str) fails { EditError } {
+    if !is_ident(name, false) || name == "name" || name == "style" || name == "class" || name == "className" {
+        fail EditError { message: "a part of a component needs a name like title, not \"$name\"" }
+    }
+}
+
+/// The class of an `<svg>` is kept on the node, so drop it from the source.
+priv fn without_class(src: str) -> str {
+    let gt = src.find(">") ?? 0
+    let at = src.find(" class=") ?? src.len()
+    let from: u64 = at + 7
+    if at >= gt || from >= gt { return src.clone() }
+    let q = if src.byte(from) == '"' { "\"" } else { "'" }
+    let end = src.find_from(q, from + 1) ?? src.len()
+    if end >= src.len() { return src.clone() }
+    "${src[..at]}${src[end + 1..]}"
+}
+
+priv fn import_el(mut im: Importer, mut d: Doc, i: u64, parent: u64) -> Option<u64> fails { EditError } {
+    let tag = im.els[i].tag.clone()
+    note_attrs(mut im, i)
+    if tag == "style" || tag == "script" || tag == "link" || tag == "meta" || tag == "head" || tag == "title" { return .None }
+    let st = im.all(i)
+    let classes = el_classes(im.els[i])
+    let name = im.els[i].attr("layer-name") ?? im.els[i].attr("data-name") ?? im.els[i].attr("aria-label") ?? ""
+    if tag == "clone" {
+        let src = d.find(im.els[i].attr("node-id") ?? "")?
+        if src == 0 || d.inside(parent, src) { fail EditError { message: "<clone> cannot copy a node into itself" } }
+        let id = d.duplicate(src, parent, GONE)
+        if !classes.is_empty() { d.nodes[id].set_classes(classes) }
+        for p in parse_inline(im.els[i].attr("style") ?? "") { set_prop(mut d.nodes[id].styles, p.name, p.value) }
+        return .Some(id)
+    }
+    let inline = parse_inline(im.els[i].attr("style") ?? "")
+    if tag == "component" {
+        let of = im.els[i].attr("name") ?? ""
+        let .Some(main) = d.original(of) else { fail EditError { message: "no component \"$of\" on this canvas; mark a layer with data-component=\"$of\" or use define_component" } }
+        let node = Node { id: 0, tag, name: im.els[i].attr("data-name") ?? "", of, styles: inline, classes }
+        let props = d.prop_names(main)
+        for a in im.els[i].attrs {
+            if props.contains(a.name) { node.args.push(Prop { name: a.name.clone(), value: a.value.clone() }) }
+            else if a.name != "name" && a.name != "style" && a.name != "class" && a.name != "className" && !a.name.starts_with("data-") {
+                let _ = im.notes.insert("${node.of} has no part \"${a.name}\"; it has: ${std.text.join(props, ", ")}")
+            }
+        }
+        return .Some(d.add(move node, parent, GONE))
+    }
+    let node = Node { id: 0, tag: tag.clone(), name: name.clone(), styles: if classes.is_empty() { st.clone() } else { inline }, classes, prop: im.els[i].attr("data-prop") ?? "" }
+    if !node.prop.is_empty() { check_prop(node.prop)? }
+    if im.els[i].attr("data-component") is .Some(c) {
+        if d.original(c) is .Some(old) {
+            let gone = false
+            for x in im.doomed { if d.inside(old, x) { gone = true } }
+            if !gone { fail EditError { message: "$c already exists as n$old; copy it with <component name=\"$c\">, or edit n$old" } }
+            d.nodes[old].component = ""
+        }
+        check_component(c)?
+        node.component = c
+    }
+    if tag == "svg" {
+        node.kind = .Svg
+        node.src = without_class(im.els[i].raw)
+        return .Some(d.add(move node, parent, GONE))
+    }
+    if tag == "img" {
+        node.kind = .Image
+        node.src = im.els[i].attr("src") ?? ""
+        for a in ["width", "height"] {
+            if im.els[i].attr(a) is .Some(v) && get_prop(st, a).is_none() { set_prop(mut node.styles, a, v) }
+        }
+        return .Some(d.add(move node, parent, GONE))
+    }
+    if tag == "input" || tag == "textarea" {
+        let value = im.els[i].attr("value") ?? ""
+        let text = if value.is_empty() { im.els[i].attr("placeholder") ?? "" } else { move value }
+        if !text.is_empty() {
+            node.kind = .Text
+            node.runs = [Run { text }]
+        }
+        return .Some(d.add(move node, parent, GONE))
+    }
+    let flexy = is_flexy(st)
+    let pre = (get_prop(st, "white-space") ?? "").starts_with("pre")
+    let all_inline = !flexy
+    for k in im.els[i].kids { if !is_inline(im, k) { all_inline = false } }
+    if all_inline {
+        let runs: Vec<Run> = []
+        for k in im.els[i].kids.clone() { collect_runs(mut im, k, [], [], mut runs) }
+        let tidy = tidy_runs(move runs, pre)
+        if !tidy.is_empty() {
+            node.kind = .Text
+            node.runs = move tidy
+        }
+        return .Some(d.add(move node, parent, GONE))
+    }
+    if !flexy && is_mixed_line(im, i) {
+        // Lay an icon and its label out as a line.
+        flexy = true
+        set_prop(mut node.styles, "display", "flex")
+        set_prop(mut node.styles, "align-items", "center")
+        set_prop(mut node.styles, "flex-wrap", "wrap")
+        if get_prop(st, "text-align") is .Some(v) && v == "center" { set_prop(mut node.styles, "justify-content", "center") }
+        if get_prop(st, "gap").is_none() { set_prop(mut node.styles, "gap", "4px") }
+    }
+    let id = d.add(move node, parent, GONE)
+    import_kids(mut im, mut d, i, id, flexy, pre)?
+    if !d.nodes[id].prop.is_empty() && !d.nodes[id].is_part() {
+        let _ = im.notes.insert("part \"${d.nodes[id].prop}\" holds other layers, so copies cannot change it; put data-prop on the text or image itself")
+    }
+    .Some(id)
+}
+
+/// Parses `html` into nodes appended under `parent`. Returns their ids and notes on what was dropped.
+pub fn Doc.import_html(mut d: Doc, html: str, parent: u64, doomed: Vec<u64>) -> (Vec<u64>, Vec<str>) fails { EditError } {
+    let im = Importer { els: parse_markup(html), notes: Set.new(), sheet: d.classes.clone(), doomed: doomed.clone() }
+    let before = d.nodes[parent].kids.len()
+    let flexy = is_flexy(full_styles(d.classes, d.nodes[parent]))
+    // A whole document: use what is inside <body>.
+    let root: u64 = 0
+    for i in 0..im.els.len() { if im.els[i].tag == "body" { root = i } }
+    if root == 0 && im.els[0].kids.len() > 0 {
+        for k in im.els[0].kids { if im.els[k].tag == "html" { root = k } }
+    }
+    import_kids(mut im, mut d, root, parent, flexy, false)?
+    let ids: Vec<u64> = []
+    for k in before..d.nodes[parent].kids.len() { ids.push(d.nodes[parent].kids[k]) }
+    let notes: Vec<str> = []
+    for n in im.notes.items_view() { notes.push(n.clone()) }
+    (move ids, move notes)
+}
+
+// ---------------------------------------------------------------- HTML out
+
+pub fn style_attr(styles: Vec<Prop>) -> str {
+    let out = ""
+    for p in styles {
+        if !out.is_empty() { out.push("; ") }
+        out.push("${p.name}: ${p.value}")
+    }
+    out
+}
+
+priv fn style_jsx(styles: Vec<Prop>) -> str {
+    let out = ""
+    for p in styles {
+        if !out.is_empty() { out.push(", ") }
+        let key = if p.name.starts_with("--") { "\"${p.name}\"" } else { camel(p.name) }
+        out.push("$key: ${std.json.encode(p.value)}")
+    }
+    out
+}
+
+priv fn push_attrs(mut out: str, classes: Vec<str>, styles: Vec<Prop>, jsx: bool) {
+    if !classes.is_empty() { out.push(" ${if jsx { "className" } else { "class" }}=\"${escape_html(std.text.join(classes, " "))}\"") }
+    if styles.is_empty() { return }
+    if jsx { out.push(" style={{ ${style_jsx(styles)} }}") }
+    else { out.push(" style=\"${escape_html(style_attr(styles))}\"") }
+}
+
+priv fn push_text(mut out: str, s: str, jsx: bool) {
+    let first = true
+    for line in s.split("\n") {
+        if !first { out.push(if jsx { "<br />" } else { "<br>" }) }
+        first = false
+        let e = escape_html(line)
+        out.push(if jsx { e.replace("{", "&#123;").replace("}", "&#125;") } else { e })
+    }
+}
+
+/// A text value as a JSX expression.
+priv fn jsx_value(s: str) -> str {
+    if !s.contains("\n") { return std.json.encode(s) }
+    let out = "<>"
+    push_text(mut out, s, true)
+    out.push("</>")
+    out
+}
+
+/// Writes a subtree as HTML or JSX. Nodes numbered below `ids` get a data-id.
+pub fn Doc.markup(d: Doc, id: u64, jsx: bool, ids: u64, depth: u64, mut out: str) { d.write_node(id, jsx, ids, depth, GONE, mut out) }
+
+/// Writes a component as a React function.
+pub fn Doc.write_component(d: Doc, name: str, mut out: str) {
+    let .Some(main) = d.original(name) else { return }
+    let parts = d.parts(main)
+    let params: Vec<str> = []
+    for p in d.prop_names(main) {
+        for q in parts {
+            if q.0 != p { continue }
+            let n: view Node = d.nodes[q.1]
+            params.push("$p = ${if n.kind is .Image { std.json.encode(n.src) } else { jsx_value(n.text()) }}")
+            break
+        }
+    }
+    let (classed, styled) = d.restyled(name)
+    if classed { params.push("className = \"\"") }
+    if styled { params.push("style") }
+    out.push("function $name(${if params.is_empty() { "" } else { "{ ${std.text.join(params, ", ")} }" }}) {\n  return (\n")
+    d.write_node(main, true, 0, 2, main, mut out)
+    out.push("  );\n}\n\n")
+}
+
+/// Do any copies add classes or styles?
+priv fn Doc.restyled(d: Doc, name: str) -> (bool, bool) {
+    let classed = false
+    let styled = false
+    for c in d.copies(name) {
+        if !d.nodes[c].classes.is_empty() { classed = true }
+        if !d.nodes[c].styles.is_empty() { styled = true }
+    }
+    (classed, styled)
+}
+
+/// `main` is the original being written as a function, where parts become props.
+priv fn Doc.write_node(d: Doc, id: u64, jsx: bool, ids: u64, depth: u64, main: u64, mut out: str) {
+    let n: view Node = d.nodes[id]
+    for _ in 0..depth { out.push("  ") }
+    if jsx && id != main && (!n.of.is_empty() || !n.component.is_empty()) {
+        // A copy, or the original where it stands.
+        out.push("<${if n.of.is_empty() { n.component.clone() } else { n.of.clone() }}")
+        if n.component.is_empty() { push_attrs(mut out, n.classes, n.styles, true) }
+        for a in n.args {
+            if a.value.contains("\n") { out.push(" ${a.name}={${jsx_value(a.value)}}") } else { out.push(" ${a.name}=\"${escape_html(a.value)}\"") }
+        }
+        out.push(" />\n")
+        return
+    }
+    let styles = written_styles(d.classes, n)
+    let part = main != GONE && !n.prop.is_empty() && n.is_part()
+    if n.kind is .Svg {
+        // Keep the original source, with the node's own styles on top.
+        let gt = n.src.find(">") ?? 0
+        let head = n.src[..gt].clone()
+        let cut = head.find(" style=") ?? head.len()
+        let quote: u64 = cut + 7
+        let rest = if cut < head.len() && quote < head.len() {
+            let q = if head.byte(quote) == '"' { "\"" } else { "'" }
+            let end = head.find_from(q, quote + 1) ?? head.len() - 1
+            head[end + 1..].clone()
+        } else { "" }
+        out.push(head[..cut])
+        push_attrs(mut out, n.classes, styles, jsx)
+        out.push(rest)
+        out.push(n.src[gt..])
+        out.push("\n")
+        return
+    }
+    out.push("<${n.tag}")
+    if id < ids { out.push(" data-id=\"n$id\"") }
+    if !n.name.is_empty() { out.push(" data-name=\"${escape_html(n.name)}\"") }
+    let (classed, styled) = if id == main { d.restyled(n.component) } else { (false, false) }
+    if classed {
+        let own = std.text.join(n.classes, " ")
+        out.push(if own.is_empty() { " className={className}" } else { " className={\"$own \" + className}" })
+    } else { push_attrs(mut out, n.classes, [], jsx) }
+    if styled { out.push(" style={{ ${style_jsx(styles)}${if styles.is_empty() { "" } else { ", " }}...style }}") }
+    else { push_attrs(mut out, [], styles, jsx) }
+    if n.kind is .Image {
+        out.push(if part { " src={${n.prop}}" } else { " src=\"${escape_html(n.src)}\"" })
+        out.push("${if jsx { " /" } else { "" }}>\n")
+        return
+    }
+    if (n.tag == "input" || n.tag == "hr") && n.kids.is_empty() {
+        if part { out.push(" value={${n.prop}}") } else if n.kind is .Text { out.push(" value=\"${escape_html(n.text())}\"") }
+        out.push("${if jsx { " /" } else { "" }}>\n")
+        return
+    }
+    out.push(">")
+    if part {
+        // As on the canvas, a value keeps the style of the only run it replaces.
+        let bare = n.runs.len() != 1 || n.runs[0].styles.is_empty() && n.runs[0].classes.is_empty()
+        if !bare { out.push("<span"); push_attrs(mut out, n.runs[0].classes, n.runs[0].styles, true); out.push(">") }
+        out.push("{${n.prop}}")
+        if !bare { out.push("</span>") }
+        out.push("</${n.tag}>\n")
+        return
+    }
+    for r in n.runs {
+        if r.styles.is_empty() && r.classes.is_empty() { push_text(mut out, r.text, jsx); continue }
+        out.push("<span")
+        push_attrs(mut out, r.classes, r.styles, jsx)
+        out.push(">")
+        push_text(mut out, r.text, jsx)
+        out.push("</span>")
+    }
+    if !n.kids.is_empty() {
+        out.push("\n")
+        for k in n.kids { d.write_node(k, jsx, ids, depth + 1, main, mut out) }
+        for _ in 0..depth { out.push("  ") }
+    }
+    out.push("</${n.tag}>\n")
+}
+
+test "import: text, boxes, inline runs, icons" {
+    let d = Doc.new("t")
+    let (ids, notes) = d.import_html("<div class=x style='display:flex'><svg viewBox='0 0 1 1'/>Hi <b>you</b></div><p>a\n  <b>b</b> c</p>", 0, [])?
+    assert ids.len() == 2 && notes.len() == 1
+    let row = d.nodes[ids[0]].clone()
+    assert row.kids.len() == 3 && d.nodes[row.kids[0]].kind is .Svg
+    let p = d.nodes[ids[1]].clone()
+    assert p.kind is .Text && p.text() == "a b c" && p.runs.len() == 3
+}
+
+test "round trip through HTML keeps the tree" {
+    let d = Doc.new("t")
+    let (ids, _) = d.import_html("<div style=\"display: flex; gap: 8px\"><p style=\"color: red\">x &lt; <b>y</b><br>z</p><img src=\"a.png\"></div>", 0, [])?
+    let out = ""
+    d.markup(ids[0], false, 0, 0, mut out)
+    let d2 = Doc.new("t")
+    let (ids2, _) = d2.import_html(out, 0, [])?
+    let out2 = ""
+    d2.markup(ids2[0], false, 0, 0, mut out2)
+    assert out == out2 && d2.nodes[d2.nodes[ids2[0]].kids[0]].text() == "x < y\nz"
+}
+
+test "remove and duplicate" {
+    let d = Doc.new("t")
+    let (ids, _) = d.import_html("<div style='display:flex'><p>a</p><p>b</p></div>", 0, [])?
+    let copy = d.duplicate(ids[0], 0, GONE)
+    let _ = d.remove(ids[0])
+    assert !d.exists(ids[0]) && d.nodes[copy].kids.len() == 2 && d.nodes[0].kids.len() == 1
+    let back = std.json.decode<Doc>(std.json.encode(d))?
+    assert back == d
+}

@@ -1,0 +1,14 @@
+#!/bin/bash
+# a compiler for blood on a mac: apple clang compiles, zig links for arm64 linux
+args=(); link=1; skip=
+for a in "$@"; do
+  case "$a" in -c|-S|-E|--version|-v|-dump*|-print*|'-###') link=;; esac
+  case "$a" in
+    # zig has its own target flag and lacks these linker options
+    --target=*|-fuse-ld=*|-mcpu=*|-march=*|-Wl,--push-state|-Wl,--pop-state|-Wl,-z,nopack-relative-relocs) ;;
+    -target) skip=1 ;;
+    *) if [ -n "$skip" ]; then skip=; else args+=("$a"); fi ;;
+  esac
+done
+[ -z "$link" ] && exec /usr/bin/clang "$@"
+exec uvx --quiet --from ziglang==0.15.1 python-zig cc -target aarch64-linux-gnu.2.31 "${args[@]}"

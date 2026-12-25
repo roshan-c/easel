@@ -1,0 +1,177 @@
+/// A forgiving parser for the HTML and SVG that agents write.
+namespace easel
+
+pub struct Attr { name: str, value: str }
+
+/// A text node has an empty tag. `raw` holds the source of an `<svg>` element.
+pub struct El { tag: str = "", attrs: Vec<Attr> = [], text: str = "", raw: str = "", kids: Vec<u64> = [] }
+
+pub fn El.attr(e: El, name: str) -> Option<str> {
+    for a in e.attrs { if a.name == name { return .Some(a.value.clone()) } }
+    .None
+}
+
+const ENTITIES: [(str, u32); 32] = [
+    ("amp", 38), ("lt", 60), ("gt", 62), ("quot", 34), ("apos", 39), ("nbsp", 160), ("copy", 169), ("reg", 174),
+    ("trade", 8482), ("hellip", 8230), ("mdash", 8212), ("ndash", 8211), ("middot", 183), ("bull", 8226),
+    ("larr", 8592), ("uarr", 8593), ("rarr", 8594), ("darr", 8595), ("lsquo", 8216), ("rsquo", 8217),
+    ("ldquo", 8220), ("rdquo", 8221), ("laquo", 171), ("raquo", 187), ("times", 215), ("divide", 247),
+    ("deg", 176), ("euro", 8364), ("pound", 163), ("yen", 165), ("check", 10003), ("star", 9734),
+]
+
+pub fn decode_entities(s: str) -> str {
+    if !s.contains("&") { return s.clone() }
+    let out = ""
+    let i: u64 = 0
+    while i < s.len() {
+        let amp = s.find_from("&", i) ?? s.len()
+        out.push(s[i..amp])
+        if amp == s.len() { break }
+        i = amp + 1
+        let semi = s.find_from(";", i) ?? s.len()
+        let code: u32 = 0
+        if semi < s.len() && semi - i <= 10 && semi > i {
+            let name = s[i..semi]
+            if name.starts_with("#x") || name.starts_with("#X") {
+                let b: [u8] = name
+                for c in b[2..] {
+                    let d = std.text.ascii_lower(c)
+                    if d >= '0' && d <= '9' { code = code * 16 + (d - '0').to_u32() }
+                    else if d >= 'a' && d <= 'f' { code = code * 16 + (d - 'a').to_u32() + 10 }
+                }
+            } else if name.starts_with("#") {
+                code = (std.num.parse_u64(name[1..]) ?? 0).to_u32()
+            } else {
+                for k in 0..ENTITIES.len() { if ENTITIES[k].0 == name { code = ENTITIES[k].1 } }
+            }
+        }
+        if code > 0 && code < 0x110000 && !(code >= 0xd800 && code < 0xe000) {
+            put_char(mut out, code)
+            i = semi + 1
+        } else { out.push("&") }
+    }
+    out
+}
+
+pub fn escape_html(s: str) -> str {
+    s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace("\"", "&quot;")
+}
+
+priv fn is_space(c: u8) -> bool { c == ' ' || c == '\n' || c == '\t' || c == '\r' }
+
+priv fn is_void(tag: str) -> bool {
+    tag == "br" || tag == "img" || tag == "hr" || tag == "input" || tag == "meta" || tag == "link" || tag == "source" || tag == "wbr" || tag == "component"
+}
+
+/// Parses markup into a flat list. Element 0 is a root holding the top-level nodes.
+pub fn parse_markup(s: str) -> Vec<El> {
+    let els: Vec<El> = [El { tag: "#root" }]
+    let stack: Vec<u64> = [0]
+    let starts: Vec<u64> = [0]
+    let b: [u8] = s
+    let n = b.len()
+    let i: u64 = 0
+    while i < n {
+        let top = stack[stack.len() - 1]
+        if b[i] != '<' || i + 1 >= n || is_space(b[i + 1]) {
+            let lt = s.find_from("<", i + 1) ?? n
+            let id = els.len()
+            els.push(El { text: decode_entities(s[i..lt].clone()) })
+            els[top].kids.push(id)
+            i = lt
+            continue
+        }
+        if s[i..].starts_with("<!--") {
+            let end = s.find_from("-->", i) ?? n
+            i = umin(end + 3, n)
+            continue
+        }
+        if b[i + 1] == '!' || b[i + 1] == '?' {
+            i = umin((s.find_from(">", i) ?? n) + 1, n)
+            continue
+        }
+        if b[i + 1] == '/' {
+            let gt = s.find_from(">", i) ?? n
+            let tag = std.text.lower(s[i + 2..gt].trim())
+            i = umin(gt + 1, n)
+            // Close up to the matching open tag; ignore a stray close.
+            let k = stack.len()
+            while k > 1 {
+                k -= 1
+                if els[stack[k]].tag == tag {
+                    if tag == "svg" { els[stack[k]].raw = s[starts[k]..i].clone() }
+                    stack.truncate(k)
+                    starts.truncate(k)
+                    break
+                }
+            }
+            continue
+        }
+        let open = i
+        i += 1
+        let from = i
+        while i < n && !is_space(b[i]) && b[i] != '>' && b[i] != '/' { i += 1 }
+        let el = El { tag: s[from..i].clone() }
+        // SVG names such as linearGradient are case sensitive; HTML names are not.
+        if !el.tag.contains("Gradient") && el.tag != "clipPath" { el.tag = std.text.lower(el.tag) }
+        let selfclose = false
+        while i < n && b[i] != '>' {
+            if is_space(b[i]) { i += 1; continue }
+            if b[i] == '/' { selfclose = true; i += 1; continue }
+            selfclose = false
+            let nf = i
+            while i < n && !is_space(b[i]) && b[i] != '=' && b[i] != '>' && b[i] != '/' { i += 1 }
+            let name = s[nf..i].clone()
+            while i < n && is_space(b[i]) { i += 1 }
+            let value = ""
+            if i < n && b[i] == '=' {
+                i += 1
+                while i < n && is_space(b[i]) { i += 1 }
+                if i < n && (b[i] == '"' || b[i] == '\'') {
+                    let q = b[i]
+                    let vf = i + 1
+                    i = vf
+                    while i < n && b[i] != q { i += 1 }
+                    value = decode_entities(s[vf..i].clone())
+                    i = umin(i + 1, n)
+                } else {
+                    let vf = i
+                    while i < n && !is_space(b[i]) && b[i] != '>' { i += 1 }
+                    value = decode_entities(s[vf..i].clone())
+                }
+            }
+            if i == nf { i += 1 } else { el.attrs.push(Attr { name, value }) }
+        }
+        i = umin(i + 1, n)
+        let tag = el.tag.clone()
+        if selfclose && tag == "svg" { el.raw = s[open..i].clone() }
+        let id = els.len()
+        els.push(move el)
+        els[top].kids.push(id)
+        if tag == "script" || tag == "style" {
+            let end = s.find_from("</", i) ?? n
+            els[id].text = s[i..end].clone()
+            i = umin((s.find_from(">", end) ?? n) + 1, n)
+        } else if !selfclose && !is_void(tag) {
+            stack.push(id)
+            starts.push(open)
+        }
+    }
+    els
+}
+
+test "nesting, attributes, entities and raw svg" {
+    let e = parse_markup("<div style=\"color: red\" hidden><p>a &amp; b<br>c</p><!-- x --><svg viewBox='0 0 1 1'><path d=\"M0 0\"/></svg></div>")
+    let d = e[e[0].kids[0]].kids.clone()
+    assert d.len() == 2
+    assert e[e[d[0]].kids[0]].text == "a & b"
+    assert e[d[1]].raw.starts_with("<svg") && e[d[1]].raw.ends_with("</svg>")
+    assert e[1].attr("style") == .Some("color: red") && e[1].attr("hidden") == .Some("")
+    assert e[d[1]].attr("viewBox") == .Some("0 0 1 1")
+}
+
+test "broken markup does not hang" {
+    let _ = parse_markup("<div><span a= <b></p></div")
+    let _ = parse_markup("< <<>")
+    let _ = parse_markup("</x>&#xZZ;&;")
+}

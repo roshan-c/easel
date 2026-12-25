@@ -1,0 +1,438 @@
+/// Computed styles.
+namespace easel
+
+@derive(Copy, Eq, Show)
+pub enum Display { Block, Flex, Grid, None }
+@derive(Copy, Eq, Show)
+pub enum Align { Start, Center, End, Stretch, Baseline, Between, Around, Evenly }
+@derive(Copy, Eq, Show)
+pub enum Position { Static, Relative, Absolute }
+@derive(Copy, Eq, Show)
+pub enum Track { Px { v: f64 }, Pct { v: f64 }, Fr { v: f64 }, Auto, Fill { min: f64 } }
+@derive(Copy, Eq, Show)
+pub enum LineHeight { Normal, Mult { v: f64 }, Px { v: f64 } }
+@derive(Copy, Eq, Show)
+pub enum Fit { Fill, Contain, Cover, None }
+
+const ZERO: Len = Len.Of { px: 0.0, pct: 0.0 }
+const HALF: Len = Len.Of { px: 0.0, pct: 0.5 }
+
+/// Edges run top, right, bottom, left. Widths and heights are border-box.
+pub struct Style {
+    display: Display = .Block
+    /// Shrinks to its content in block flow.
+    inline: bool = false
+    row: bool = true
+    reverse: bool = false
+    wrap: bool = false
+    justify: Align = .Start
+    align: Align = .Stretch
+    align_self: Option<Align> = .None
+    justify_items: Align = .Stretch
+    grow: f64 = 0.0
+    shrink: f64 = 1.0
+    basis: Len = .Auto
+    order: f64 = 0.0
+    row_gap: f64 = 0.0
+    col_gap: f64 = 0.0
+    cols: Vec<Track> = []
+    rows: Vec<Track> = []
+    col_start: u64 = 0
+    col_span: u64 = 1
+    row_start: u64 = 0
+    row_span: u64 = 1
+    pad: [f64; 4] = [0.0; 4]
+    margin: [Len; 4] = [ZERO; 4]
+    inset: [Len; 4] = [Len.Auto; 4]
+    border: [f64; 4] = [0.0; 4]
+    border_color: [Option<Color>; 4] = [Option<Color>.None; 4]
+    border_on: [bool; 4] = [false; 4]
+    border_dash: str = "solid"
+    w: Len = .Auto
+    h: Len = .Auto
+    min_w: Len = .Auto
+    min_h: Len = .Auto
+    max_w: Len = .Auto
+    max_h: Len = .Auto
+    aspect: f64 = 0.0
+    position: Position = .Static
+    z: f64 = 0.0
+    clip: bool = false
+    bg: Option<Color> = .None
+    layers: Vec<Bg> = []
+    bg_fit: Fit = .None
+    bg_pos: [Len; 2] = [ZERO; 2]
+    clip_text: bool = false
+    radius: [Len; 4] = [ZERO; 4]
+    shadows: Vec<Shadow> = []
+    opacity: f64 = 1.0
+    hidden: bool = false
+    transform: Vec<TOp> = []
+    fit: Fit = .Fill
+    fit_pos: [Len; 2] = [HALF; 2]
+    // Inherited from here on.
+    color: Color = Color {}
+    family: str = "Inter"
+    size: f64 = 16.0
+    weight: u64 = 400
+    italic: bool = false
+    line_height: LineHeight = .Normal
+    spacing: f64 = 0.0
+    text_align: Align = .Start
+    underline: bool = false
+    strike: bool = false
+    casing: str = "none"
+    tabular: bool = false
+    nowrap: bool = false
+    pre: bool = false
+    ellipsis: bool = false
+    clamp: u64 = 0
+}
+
+pub fn Style.inherit(p: Style) -> Style {
+    Style {
+        color: p.color, family: p.family.clone(), size: p.size, weight: p.weight, italic: p.italic,
+        line_height: p.line_height, spacing: p.spacing, text_align: p.text_align, underline: p.underline,
+        strike: p.strike, casing: p.casing.clone(), tabular: p.tabular, nowrap: p.nowrap, pre: p.pre, hidden: p.hidden,
+    }
+}
+
+priv fn parse_align(s: str) -> Option<Align> {
+    if s == "start" || s == "flex-start" || s == "left" || s == "normal" || s == "self-start" { .Some(.Start) }
+    else if s == "center" { .Some(.Center) }
+    else if s == "end" || s == "flex-end" || s == "right" || s == "self-end" { .Some(.End) }
+    else if s == "stretch" { .Some(.Stretch) }
+    else if s == "baseline" { .Some(.Baseline) }
+    else if s == "space-between" { .Some(.Between) }
+    else if s == "space-around" { .Some(.Around) }
+    else if s == "space-evenly" { .Some(.Evenly) }
+    else { .None }
+}
+
+priv fn parse_fit(v: str) -> Option<Fit> { if v == "cover" { .Some(.Cover) } else if v == "contain" { .Some(.Contain) } else { .None } }
+
+/// `background-position` and `object-position`: horizontal, then vertical.
+priv fn parse_spot(v: str, em: f64) -> Option<[Len; 2]> {
+    let out: [Len; 2] = [HALF; 2]
+    let i: u64 = 0
+    for t in split_top(v, ' ') {
+        if t == "left" { out[0] = ZERO }
+        else if t == "right" { out[0] = .Of { px: 0.0, pct: 1.0 } }
+        else if t == "top" { out[1] = ZERO }
+        else if t == "bottom" { out[1] = .Of { px: 0.0, pct: 1.0 } }
+        else if t != "center" { if i > 1 { return .None }; out[i] = parse_len(t, em)? }
+        i += 1
+    }
+    .Some(out)
+}
+
+/// Expands 1 to 4 values to top, right, bottom, left.
+priv fn four(parts: Vec<str>) -> Option<[u64; 4]> {
+    match parts.len() {
+        1 => .Some([0, 0, 0, 0])
+        2 => .Some([0, 1, 0, 1])
+        3 => .Some([0, 1, 2, 1])
+        4 => .Some([0, 1, 2, 3])
+        _ => .None
+    }
+}
+
+priv fn edge_of(name: str) -> Option<u64> {
+    if name == "top" || name == "block-start" { .Some(0) } else if name == "right" || name == "inline-end" { .Some(1) }
+    else if name == "bottom" || name == "block-end" { .Some(2) } else if name == "left" || name == "inline-start" { .Some(3) }
+    else { .None }
+}
+
+priv fn parse_track(s: str, em: f64) -> Option<Track> {
+    if s.ends_with("fr") { return .Some(.Fr(num(s[..s.len() - 2])?)) }
+    if call_args(s, "minmax") is .Some(a) {
+        let p = split_top(a, ',')
+        if p.len() != 2 { return .None }
+        return parse_track(p[1], em)
+    }
+    match parse_len(s, em)? {
+        .Of { px, pct } => .Some(if pct != 0.0 { .Pct(pct) } else { .Px(px) })
+        _ => .Some(.Auto)
+    }
+}
+
+priv fn parse_tracks(s: str, em: f64) -> Option<Vec<Track>> {
+    let out: Vec<Track> = []
+    if s == "none" { return .Some(move out) }
+    for t in split_top(s, ' ') {
+        if call_args(t, "repeat") is .Some(a) {
+            let p = split_top(a, ',')
+            if p.len() < 2 { return .None }
+            if p[0].starts_with("auto") {
+                let min: f64 = 100.0
+                if call_args(p[1], "minmax") is .Some(mm) { min = parse_px(split_top(mm, ',')[0], em)? }
+                else { min = parse_px(p[1], em)? }
+                out.push(.Fill(min.max(1.0)))
+            } else {
+                let n = std.num.parse_u64(p[0]) ?? 0
+                if n == 0 || n > 200 { return .None }
+                for _ in 0..n { for x in split_top(p[1], ' ') { out.push(parse_track(x, em)?) } }
+            }
+        } else { out.push(parse_track(t, em)?) }
+    }
+    .Some(move out)
+}
+
+/// `span 2`, `1 / 3`, `1 / -1`, `2` give a 1-based start (0 = auto) and a span. A span of 1000 runs to the end.
+priv fn parse_placement(s: str) -> Option<(u64, u64)> {
+    let p = s.split("/")
+    let a = p[0].trim().clone()
+    let start: u64 = 0
+    let span: u64 = 1
+    if a.starts_with("span ") { span = std.num.parse_u64(a[5..].trim()) ?? 1 }
+    else if a != "auto" { start = std.num.parse_u64(a) ?? 0; if start == 0 { return .None } }
+    if p.len() > 1 {
+        let b = p[1].trim().clone()
+        if b == "-1" { span = 1000 }
+        else if b.starts_with("span ") { span = std.num.parse_u64(b[5..].trim()) ?? 1 }
+        else {
+            let e = std.num.parse_u64(b) ?? 0
+            if e <= start { return .None }
+            span = e - start
+        }
+    }
+    .Some((start, umax(span, 1)))
+}
+
+priv fn border_part(mut s: Style, edges: [u64], v: str, em: f64) -> Option<()> {
+    let width: f64 = 3.0
+    let on = true
+    let color: Option<Color> = .None
+    for t in split_top(v, ' ') {
+        if t == "none" || t == "hidden" { on = false }
+        else if t == "solid" || t == "dashed" || t == "dotted" || t == "double" { s.border_dash = t.clone() }
+        else if parse_px(t, em) is .Some(w) { width = w }
+        else { color = .Some(parse_color(t)?) }
+    }
+    for e in edges {
+        s.border[e] = width
+        s.border_on[e] = on && width > 0.0
+        s.border_color[e] = color
+    }
+    .Some(())
+}
+
+const ALL: [u64; 4] = [0, 1, 2, 3]
+
+/// Applies one declaration. `.None` means it was not understood or has no effect here.
+pub fn Style.apply(mut s: Style, name: str, raw: str) -> Option<()> {
+    let v = raw.trim().clone()
+    let em = s.size
+    if name.starts_with("--") { return .Some(()) }
+    if v == "inherit" || v == "initial" || v == "unset" { return .None }
+    if name == "display" {
+        s.inline = v.starts_with("inline")
+        s.display = if v.contains("flex") { .Flex } else if v.contains("grid") { .Grid } else if v == "none" { .None }
+            else if v == "block" || v.starts_with("inline") || v == "flow-root" || v == "-webkit-box" || v == "contents" { .Block } else { return .None }
+    }
+    else if name == "flex-direction" { s.row = v.starts_with("row"); s.reverse = v.ends_with("reverse") }
+    else if name == "flex-wrap" { s.wrap = v.starts_with("wrap") }
+    else if name == "flex-flow" { for t in split_top(v, ' ') { s.apply(if t.contains("wrap") { "flex-wrap" } else { "flex-direction" }, t)? } }
+    else if name == "justify-content" { s.justify = parse_align(v)? }
+    else if name == "align-items" { s.align = parse_align(v)? }
+    else if name == "justify-items" { s.justify_items = parse_align(v)? }
+    else if name == "place-items" { s.align = parse_align(split_top(v, ' ')[0])?; s.justify_items = parse_align(split_top(v, ' ')[split_top(v, ' ').len() - 1])? }
+    else if name == "place-content" { s.justify = parse_align(split_top(v, ' ')[split_top(v, ' ').len() - 1])? }
+    else if name == "align-self" { s.align_self = if v == "auto" { .None } else { .Some(parse_align(v)?) } }
+    else if name == "flex-grow" { s.grow = num(v)? }
+    else if name == "flex-shrink" { s.shrink = num(v)? }
+    else if name == "flex-basis" { s.basis = parse_len(v, em)? }
+    else if name == "flex" {
+        let p = split_top(v, ' ')
+        if v == "none" { s.grow = 0.0; s.shrink = 0.0; s.basis = .Auto }
+        else if v == "auto" { s.grow = 1.0; s.shrink = 1.0; s.basis = .Auto }
+        else {
+            s.grow = 1.0
+            s.shrink = 1.0
+            s.basis = ZERO
+            let seen: u64 = 0
+            for t in p {
+                if num(t) is .Some(x) && seen < 2 { if seen == 0 { s.grow = x } else { s.shrink = x }; seen += 1 }
+                else { s.basis = parse_len(t, em)? }
+            }
+        }
+    }
+    else if name == "order" { s.order = num(v)? }
+    else if name == "gap" || name == "grid-gap" {
+        let p = split_top(v, ' ')
+        s.row_gap = parse_px(p[0], em)?
+        s.col_gap = parse_px(p[p.len() - 1], em)?
+    }
+    else if name == "row-gap" { s.row_gap = parse_px(v, em)? }
+    else if name == "column-gap" { s.col_gap = parse_px(v, em)? }
+    else if name == "grid-template-columns" { s.cols = parse_tracks(v, em)? }
+    else if name == "grid-template-rows" { s.rows = parse_tracks(v, em)? }
+    else if name == "grid-column" { let p = parse_placement(v)?; s.col_start = p.0; s.col_span = p.1 }
+    else if name == "grid-row" { let p = parse_placement(v)?; s.row_start = p.0; s.row_span = p.1 }
+    else if name == "padding" {
+        let p = split_top(v, ' ')
+        let ix = four(p)?
+        for i in 0..4 { s.pad[i] = parse_px(p[ix[i]], em)? }
+    }
+    else if name == "padding-inline" || name == "padding-block" {
+        let p = split_top(v, ' ')
+        let first: u64 = if name == "padding-inline" { 3 } else { 0 }
+        let second: u64 = if name == "padding-inline" { 1 } else { 2 }
+        s.pad[first] = parse_px(p[0], em)?
+        s.pad[second] = parse_px(p[p.len() - 1], em)?
+    }
+    else if name.starts_with("padding-") { s.pad[edge_of(name[8..])?] = parse_px(v, em)? }
+    else if name == "margin" {
+        let p = split_top(v, ' ')
+        let ix = four(p)?
+        for i in 0..4 { s.margin[i] = parse_len(p[ix[i]], em)? }
+    }
+    else if name == "margin-inline" || name == "margin-block" {
+        let p = split_top(v, ' ')
+        let first: u64 = if name == "margin-inline" { 3 } else { 0 }
+        let second: u64 = if name == "margin-inline" { 1 } else { 2 }
+        s.margin[first] = parse_len(p[0], em)?
+        s.margin[second] = parse_len(p[p.len() - 1], em)?
+    }
+    else if name.starts_with("margin-") { s.margin[edge_of(name[7..])?] = parse_len(v, em)? }
+    else if name == "inset" {
+        let p = split_top(v, ' ')
+        let ix = four(p)?
+        for i in 0..4 { s.inset[i] = parse_len(p[ix[i]], em)? }
+    }
+    else if edge_of(name) is .Some(e) { s.inset[e] = parse_len(v, em)? }
+    else if name == "border" { border_part(mut s, ALL, v, em)? }
+    else if name == "border-width" || name == "border-color" || name == "border-style" {
+        let p = split_top(v, ' ')
+        let ix = four(p)?
+        for i in 0..4 {
+            if name == "border-width" { s.border[i] = parse_px(p[ix[i]], em)?; s.border_on[i] = s.border[i] > 0.0 }
+            else if name == "border-color" { s.border_color[i] = .Some(parse_color(p[ix[i]])?) }
+            else { s.border_on[i] = p[ix[i]] != "none"; if s.border_on[i] { s.border_dash = p[ix[i]].clone() } }
+        }
+    }
+    else if name == "border-radius" {
+        let p = split_top(v, ' ')
+        let ix = four(p)?
+        for i in 0..4 { s.radius[i] = parse_len(p[ix[i]], em)? }
+    }
+    else if name == "border-top-left-radius" { s.radius[0] = parse_len(v, em)? }
+    else if name == "border-top-right-radius" { s.radius[1] = parse_len(v, em)? }
+    else if name == "border-bottom-right-radius" { s.radius[2] = parse_len(v, em)? }
+    else if name == "border-bottom-left-radius" { s.radius[3] = parse_len(v, em)? }
+    else if name.starts_with("border-") {
+        let p = name[7..].clone().split("-")
+        let e = edge_of(p[0])?
+        if p.len() == 1 { border_part(mut s, [e], v, em)? }
+        else if p[1] == "width" { s.border[e] = parse_px(v, em)?; s.border_on[e] = s.border[e] > 0.0 }
+        else if p[1] == "color" { s.border_color[e] = .Some(parse_color(v)?) }
+        else if p[1] == "style" { s.border_on[e] = v != "none" }
+        else { return .None }
+    }
+    else if name == "width" { s.w = parse_len(v, em)? }
+    else if name == "height" { s.h = parse_len(v, em)? }
+    else if name == "min-width" { s.min_w = parse_len(v, em)? }
+    else if name == "min-height" { s.min_h = parse_len(v, em)? }
+    else if name == "max-width" { s.max_w = parse_len(v, em)? }
+    else if name == "max-height" { s.max_h = parse_len(v, em)? }
+    else if name == "aspect-ratio" {
+        let p = v.split("/")
+        s.aspect = num(p[0])? / (if p.len() > 1 { num(p[1])? } else { 1.0 })
+        if !(s.aspect > 0.0 && s.aspect.is_finite()) { s.aspect = 0.0; return .None }
+    }
+    else if name == "position" {
+        s.position = if v == "absolute" || v == "fixed" { .Absolute } else if v == "relative" || v == "sticky" { .Relative } else { .Static }
+    }
+    else if name == "z-index" { s.z = if v == "auto" { 0.0 } else { num(v)? } }
+    else if name == "overflow" || name == "overflow-x" || name == "overflow-y" { s.clip = v != "visible" }
+    else if name == "background-color" { s.bg = .Some(parse_color(v)?) }
+    else if name == "background" || name == "background-image" {
+        s.layers.clear()
+        if name == "background" { s.bg = .None }
+        if v == "none" { return .Some(()) }
+        for part in split_top(v, ',') {
+            if parse_bg(part, em) is .Some(bg) { s.layers.push(bg); continue }
+            // A layer such as "url(x) center / cover no-repeat #fff".
+            let known = false
+            let spots: Vec<str> = []
+            for t in split_top(part.replace("/", " "), ' ') {
+                if parse_bg(t, em) is .Some(bg) { s.layers.push(bg); known = true }
+                else if parse_color(t) is .Some(c) { s.bg = .Some(c); known = true }
+                else if parse_fit(t) is .Some(f) { s.bg_fit = f }
+                else if t != "no-repeat" { spots.push(t.clone()) }
+            }
+            if !known { return .None }
+            if !spots.is_empty() { s.bg_pos = parse_spot(std.text.join(spots, " "), em)? }
+        }
+    }
+    else if name == "background-size" { s.bg_fit = if v == "100% 100%" { .Fill } else if v == "auto" { .None } else { parse_fit(v)? } }
+    else if name == "background-position" { s.bg_pos = parse_spot(v, em)? }
+    else if name == "object-position" { s.fit_pos = parse_spot(v, em)? }
+    else if name == "background-clip" || name == "-webkit-background-clip" { s.clip_text = v == "text" }
+    else if name == "-webkit-text-fill-color" { s.color = parse_color(v)? }
+    else if name == "box-shadow" { s.shadows = parse_shadows(v, em)? }
+    else if name == "opacity" { s.opacity = (if v.ends_with("%") { num(v[..v.len() - 1])? / 100.0 } else { num(v)? }).max(0.0).min(1.0) }
+    else if name == "visibility" { s.hidden = v == "hidden" }
+    else if name == "transform" { s.transform = parse_transform(v, em)? }
+    else if name == "rotate" { s.transform = parse_transform("rotate($v)", em)? }
+    else if name == "object-fit" {
+        s.fit = if v == "cover" { .Cover } else if v == "contain" || v == "scale-down" { .Contain } else if v == "none" { .None } else { .Fill }
+    }
+    else if name == "color" { s.color = parse_color(v)? }
+    else if name == "font-family" { s.family = v }
+    else if name == "font-size" { s.size = parse_px(v, em)?.max(0.0) }
+    else if name == "font-weight" {
+        s.weight = if v == "bold" || v == "bolder" { 700 } else if v == "normal" { 400 } else if v == "medium" { 500 }
+            else if v == "semibold" { 600 } else if v == "lighter" { 300 } else { num(v)?.to_u64() }
+    }
+    else if name == "font-style" { s.italic = v == "italic" || v == "oblique" }
+    else if name == "line-height" {
+        s.line_height = if v == "normal" { .Normal } else if num(v) is .Some(x) { .Mult(x) }
+            else if v.ends_with("%") { .Mult(num(v[..v.len() - 1])? / 100.0) } else { .Px(parse_px(v, em)?) }
+    }
+    else if name == "letter-spacing" { s.spacing = if v == "normal" { 0.0 } else { parse_px(v, em)? } }
+    else if name == "text-align" { s.text_align = if v == "justify" { .Start } else { parse_align(v)? } }
+    else if name == "text-decoration" || name == "text-decoration-line" { s.underline = v.contains("underline"); s.strike = v.contains("line-through") }
+    else if name == "text-transform" { s.casing = v }
+    else if name == "white-space" { s.nowrap = v == "nowrap" || v == "pre"; s.pre = v.starts_with("pre") }
+    else if name == "font-variant-numeric" || name == "font-feature-settings" { s.tabular = v.contains("tabular-nums") || v.contains("tnum") }
+    else if name == "text-wrap" { s.nowrap = v == "nowrap" }
+    else if name == "text-overflow" { s.ellipsis = v == "ellipsis" }
+    else if name == "-webkit-line-clamp" || name == "line-clamp" { s.clamp = num(v)?.to_u64() }
+    else if name == "box-sizing" { return if v == "border-box" { .Some(()) } else { .None } }
+    else if name == "cursor" || name == "user-select" || name == "-webkit-box-orient"
+        || name == "background-repeat"
+        || name == "-webkit-font-smoothing" || name == "list-style" || name == "appearance" || name == "vertical-align" {}
+    else { return .None }
+    .Some(())
+}
+
+/// Computes a node's style over its parent's.
+pub fn compute_style(props: Vec<Prop>, parent: Style) -> Style {
+    let s = parent.inherit()
+    if get_prop(props, "font-size") is .Some(v) { let _ = s.apply("font-size", v) }
+    for p in props { if p.name != "font-size" { let _ = s.apply(p.name, p.value) } }
+    for i in 0..4 { if !s.border_on[i] { s.border[i] = 0.0 } }
+    s
+}
+
+/// Declarations in `props` that Easel cannot use, as "name: value".
+pub fn unknown_props(props: Vec<Prop>) -> Vec<str> {
+    let out: Vec<str> = []
+    let s = Style {}
+    for p in props { if s.apply(p.name, p.value).is_none() { out.push("${p.name}: ${clip_text(p.value, 60)}") } }
+    out
+}
+
+test "shorthands, flex, grid and unknown properties" {
+    let s = compute_style(parse_inline("padding: 1px 2px; padding-left: 9px; flex: 1; border: 1px solid #000; border-bottom: none; grid-template-columns: repeat(2, 1fr) 20px"), Style {})
+    assert s.pad[1] == 2.0 && s.pad[3] == 9.0 && s.grow == 1.0 && s.basis == ZERO
+    assert s.border[0] == 1.0 && s.border[2] == 0.0
+    assert s.cols.len() == 3 && s.cols[2] == .Px(20.0)
+    assert unknown_props(parse_inline("filter: blur(2px); color: red; width: wide")).len() == 2
+}
+
+test "em follows the node's own font size" {
+    let s = compute_style(parse_inline("letter-spacing: -0.02em; font-size: 50px"), Style {})
+    assert s.spacing == -1.0
+}

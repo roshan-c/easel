@@ -1,0 +1,421 @@
+/// Shared styles and components. Both are expanded into plain nodes with inline styles before layout.
+namespace easel
+
+@derive(Eq, Show, std.Json)
+pub struct Class { name: str, styles: Vec<Prop> = [] }
+
+/// Stops runaway expansion, such as components nested many levels deep.
+const MAX_NODES: u64 = 100_000
+
+// ---------------------------------------------------------------- variables
+
+/// Replaces every `var(--x, fallback)` in `s`. None when a variable has no value.
+pub fn sub_vars(s: str, vars: Vec<Prop>, depth: u64) -> Option<str> {
+    if !s.contains("var(") { return .Some(s.clone()) }
+    if depth > 12 { return .None }
+    let out = ""
+    let i: u64 = 0
+    let b: [u8] = s
+    loop {
+        let at = s.find_from("var(", i) ?? s.len()
+        out.push(s[i..at])
+        if at == s.len() { return .Some(move out) }
+        let from = at + 4
+        let end = from
+        let open: u64 = 1
+        while end < b.len() {
+            if b[end] == '(' { open += 1 }
+            if b[end] == ')' { open -= 1; if open == 0 { break } }
+            end += 1
+        }
+        let inner = s[from..end].clone()
+        let comma = inner.find(",") ?? inner.len()
+        let name = inner[..comma].trim().clone()
+        let value: Option<str> = .None
+        if get_prop(vars, name) is .Some(v) { value = sub_vars(v, vars, depth + 1) }
+        if value.is_none() && comma < inner.len() { value = sub_vars(inner[comma + 1..].trim(), vars, depth + 1) }
+        match value { .Some(v) => out.push(v), .None => return .None }
+        i = umin(end + 1, s.len())
+    }
+}
+
+/// Names used by `var()` in `s`.
+priv fn var_names(s: str, mut out: Vec<str>) {
+    let i: u64 = 0
+    while (try s.find_from("var(", i)).ok() is .Some(at) {
+        let b: [u8] = s
+        let from = at + 4
+        while from < b.len() && b[from] == ' ' { from += 1 }
+        let end = from
+        while end < b.len() && b[end] != ')' && b[end] != ',' && b[end] != ' ' { end += 1 }
+        let name = s[from..end].clone()
+        if !out.contains(name) { out.push(move name) }
+        i = end
+    }
+}
+
+// ---------------------------------------------------------------- the stylesheet
+
+/// Reads `:root` and `.class` rules. Returns variables, classes and what was skipped.
+pub fn parse_sheet(css: str) -> (Vec<Prop>, Vec<Class>, Vec<str>) {
+    let s = ""
+    let i: u64 = 0
+    while i < css.len() {
+        let at = css.find_from("/*", i) ?? css.len()
+        s.push(css[i..at])
+        i = if at == css.len() { at } else { umin((css.find_from("*/", at + 2) ?? css.len()) + 2, css.len()) }
+    }
+    let vars: Vec<Prop> = []
+    let classes: Vec<Class> = []
+    let skipped: Vec<str> = []
+    let b: [u8] = s
+    i = 0
+    while (try s.find_from("{", i)).ok() is .Some(open) {
+        let end = open + 1
+        let depth: u64 = 1
+        while end < b.len() {
+            if b[end] == '{' { depth += 1 }
+            if b[end] == '}' { depth -= 1; if depth == 0 { break } }
+            end += 1
+        }
+        let heads = s[i..open].clone()
+        let body = s[open + 1..umin(end, s.len())].clone()
+        i = umin(end + 1, s.len())
+        for one in split_top(heads, ',') {
+            let sel = one.trim().clone()
+            if sel == ":root" {
+                // An empty value is kept, since it removes the variable.
+                for decl in split_top(body, ';') {
+                    let at = decl.find(":") ?? 0
+                    let name = decl[..at].trim().clone()
+                    if name.starts_with("--") { vars.push(Prop { name, value: decl[at + 1..].trim().clone() }) }
+                    else if !decl.trim().is_empty() { skipped.push(":root { ${clip_text(decl.trim(), 40)} }") }
+                }
+            } else if sel.starts_with(".") && is_class_name(sel[1..]) {
+                classes.push(Class { name: sel[1..].clone(), styles: parse_inline(body) })
+            } else { skipped.push(clip_text(sel, 60)) }
+        }
+    }
+    if !s[i..].trim().is_empty() { skipped.push(clip_text(s[i..].trim(), 60)) }
+    (move vars, move classes, move skipped)
+}
+
+priv fn is_word(c: u8) -> bool { c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' }
+
+priv fn is_class_name(s: str) -> bool {
+    let b: [u8] = s
+    for c in b { if !is_word(c) && c != '-' && c != '_' { return false } }
+    !s.is_empty()
+}
+
+/// Is `s` usable as a JavaScript name, starting with a capital or not?
+pub fn is_ident(s: str, capital: bool) -> bool {
+    let b: [u8] = s
+    for c in b { if !is_word(c) { return false } }
+    !s.is_empty() && (if capital { b[0] >= 'A' && b[0] <= 'Z' } else { b[0] >= 'a' && b[0] <= 'z' })
+}
+
+pub fn split_classes(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for w in s.replace("\n", " ").replace("\t", " ").split(" ") { if !w.is_empty() && !out.contains(w) { out.push(w.clone()) } }
+    out
+}
+
+/// What the named classes set. As in CSS, the order of the stylesheet decides, not the order of the names.
+pub fn class_styles(sheet: Vec<Class>, names: Vec<str>) -> Vec<Prop> {
+    let out: Vec<Prop> = []
+    if names.is_empty() { return out }
+    for c in sheet { if names.contains(c.name) { for p in c.styles { set_prop(mut out, p.name, p.value) } } }
+    out
+}
+
+/// What a new artboard looks like before any styles.
+pub const ARTBOARD: str = "display: flex; flex-direction: column; background: #ffffff; overflow: hidden"
+
+priv fn Node.defaults(n: Node) -> str {
+    if n.parent == 0 && n.component.is_empty() && n.tag == "div" { ARTBOARD.clone() } else { tag_styles(n.tag) }
+}
+
+/// A node with classes keeps its default styles out of `styles`, so that classes can override them.
+pub fn Node.set_classes(mut n: Node, names: Vec<str>) {
+    let base = parse_inline(n.defaults())
+    if n.classes.is_empty() && !names.is_empty() { n.styles.retain { p => !base.contains(p) } }
+    if !n.classes.is_empty() && names.is_empty() {
+        let own = std.mem.take(mut n.styles)
+        n.styles = move base
+        for p in own { set_prop(mut n.styles, p.name, p.value) }
+    }
+    n.classes = names.clone()
+}
+
+/// Tag defaults, then classes, then inline styles.
+priv fn full_styles(sheet: Vec<Class>, n: Node) -> Vec<Prop> {
+    if n.classes.is_empty() { return n.styles.clone() }
+    let out = parse_inline(n.defaults())
+    for p in class_styles(sheet, n.classes) { set_prop(mut out, p.name, p.value) }
+    for p in n.styles { set_prop(mut out, p.name, p.value) }
+    out
+}
+
+/// The inline styles to write out for a node: its own, plus tag defaults that none of its classes set.
+pub fn written_styles(sheet: Vec<Class>, n: Node) -> Vec<Prop> {
+    if n.classes.is_empty() { return n.styles.clone() }
+    let by_class = class_styles(sheet, n.classes)
+    let out: Vec<Prop> = []
+    for p in parse_inline(n.defaults()) { if get_prop(by_class, p.name).is_none() { out.push(p.clone()) } }
+    for p in n.styles { set_prop(mut out, p.name, p.value) }
+    out
+}
+
+pub fn Doc.set_sheet(mut d: Doc, vars: Vec<Prop>, classes: Vec<Class>) {
+    // Replaced in place, so changing a class does not change which class wins.
+    for v in vars {
+        let at = GONE
+        for i in 0..d.vars.len() { if d.vars[i].name == v.name { at = i } }
+        if at == GONE { d.vars.push(v.clone()) } else { d.vars[at] = v.clone() }
+    }
+    for c in classes {
+        let at = GONE
+        for i in 0..d.classes.len() { if d.classes[i].name == c.name { at = i } }
+        if at == GONE { d.classes.push(c.clone()) } else { d.classes[at] = c.clone() }
+    }
+    d.vars.retain { v => !v.value.is_empty() }
+    d.classes.retain { c => !c.styles.is_empty() }
+}
+
+pub fn sheet_css(vars: Vec<Prop>, classes: Vec<Class>) -> str {
+    let out = ""
+    if !vars.is_empty() { out.push(":root { ${style_attr(vars)} }\n") }
+    for c in classes { out.push(".${c.name} { ${style_attr(c.styles)} }\n") }
+    out
+}
+
+priv fn Doc.gather(d: Doc, id: u64, mut names: Vec<str>, mut css: str, mut comps: Vec<str>) {
+    let n: view Node = d.nodes[id]
+    for c in n.classes { if !names.contains(c) { names.push(c.clone()) } }
+    css.push(style_attr(n.styles))
+    if n.kind is .Svg { css.push(n.src) }
+    for r in n.runs {
+        for c in r.classes { if !names.contains(c) { names.push(c.clone()) } }
+        css.push(style_attr(r.styles))
+    }
+    for name in [n.of.clone(), n.component.clone()] {
+        if !name.is_empty() && !comps.contains(name) {
+            comps.push(name.clone())
+            if d.original(name) is .Some(m) { d.gather(m, mut names, mut css, mut comps) }
+        }
+    }
+    for k in n.kids { d.gather(k, mut names, mut css, mut comps) }
+}
+
+/// The part of the stylesheet that `ids` use, and the components in them.
+pub fn Doc.used(d: Doc, ids: Vec<u64>) -> (str, Vec<str>) {
+    let names: Vec<str> = []
+    let css = ""
+    let comps: Vec<str> = []
+    for id in ids { d.gather(id, mut names, mut css, mut comps) }
+    let classes: Vec<Class> = []
+    for c in d.classes { if names.contains(c.name) { css.push(style_attr(c.styles)); classes.push(c.clone()) } }
+    let used: Vec<str> = []
+    var_names(css, mut used)
+    let i: u64 = 0
+    while i < used.len() {
+        if get_prop(d.vars, used[i]) is .Some(v) { var_names(v, mut used) }
+        i += 1
+    }
+    let vars: Vec<Prop> = []
+    for v in d.vars { if used.contains(v.name) { vars.push(v.clone()) } }
+    (sheet_css(vars, classes), move comps)
+}
+
+// ---------------------------------------------------------------- components
+
+pub fn Doc.original(d: Doc, name: str) -> Option<u64> {
+    if name.is_empty() { return .None }
+    for i in 1..d.nodes.len() { if d.nodes[i].component == name { return .Some(i) } }
+    .None
+}
+
+pub fn Doc.copies(d: Doc, name: str) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in 1..d.nodes.len() { if d.nodes[i].of == name && d.exists(i) { out.push(i) } }
+    out
+}
+
+/// The parts of a component that copies can change, as (prop, node).
+pub fn Doc.parts(d: Doc, main: u64) -> Vec<(str, u64)> {
+    let out: Vec<(str, u64)> = []
+    let todo: Vec<u64> = [main]
+    while (try todo.pop()).ok() is .Some(i) {
+        // A component inside this one has its own parts.
+        if i != main && !d.nodes[i].component.is_empty() { continue }
+        if !d.nodes[i].prop.is_empty() { out.push((d.nodes[i].prop.clone(), i)) }
+        let n = d.nodes[i].kids.len()
+        for k in 0..n { todo.push(d.nodes[i].kids[n - 1 - k]) }
+    }
+    out
+}
+
+/// Prop names in order, without repeats.
+pub fn Doc.prop_names(d: Doc, main: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    for p in d.parts(main) { if !out.contains(p.0) { out.push(p.0.clone()) } }
+    out
+}
+
+/// Can a copy change this node? Only text, images and empty boxes.
+pub fn Node.is_part(n: Node) -> bool { n.kids.is_empty() && n.of.is_empty() && !(n.kind is .Svg) }
+
+/// Replaces a node's text, or an image's source.
+pub fn Node.put(mut n: Node, value: str) {
+    if n.kind is .Image { n.src = value.clone(); return }
+    let run = Run { text: value.clone() }
+    if n.runs.len() == 1 {
+        run.styles = n.runs[0].styles.clone()
+        run.classes = n.runs[0].classes.clone()
+    }
+    n.kind = .Text
+    n.runs = [move run]
+}
+
+/// Turns a copy into ordinary layers. Copies of other components inside it stay linked.
+pub fn Doc.open_copy(mut d: Doc, id: u64) {
+    let copy = d.nodes[id].clone()
+    let .Some(main) = d.original(copy.of) else { d.nodes[id].of = ""; return }
+    let n = d.nodes[main].clone()
+    let kids = std.mem.take(mut n.kids)
+    let names = n.classes.clone()
+    for c in copy.classes { if !names.contains(c) { names.push(c.clone()) } }
+    n.set_classes(names)
+    for p in copy.styles { set_prop(mut n.styles, p.name, p.value) }
+    n.id = id
+    n.parent = copy.parent
+    n.component = ""
+    if !copy.name.is_empty() { n.name = copy.name.clone() }
+    d.nodes[id] = move n
+    for k in kids { let _ = d.duplicate(k, id, GONE) }
+    for p in d.parts(id) {
+        if get_prop(copy.args, p.0) is .Some(v) && d.nodes[p.1].is_part() { d.nodes[p.1].put(v) }
+        d.nodes[p.1].prop = ""
+    }
+}
+
+priv fn Doc.open_all(mut d: Doc, id: u64) {
+    if !d.nodes[id].of.is_empty() && d.nodes.len() < MAX_NODES { d.open_copy(id) }
+    for k in d.nodes[id].kids.clone() { d.open_all(k) }
+}
+
+priv fn uses_var(props: Vec<Prop>) -> bool {
+    for p in props { if p.value.contains("var(") { return true } }
+    false
+}
+
+/// Does this canvas use shared styles or components at all?
+pub fn Doc.shares(d: Doc) -> bool {
+    if !d.vars.is_empty() || !d.classes.is_empty() { return true }
+    for n in d.nodes {
+        if !n.of.is_empty() || !n.classes.is_empty() || uses_var(n.styles) || n.kind is .Svg && n.src.contains("var(") { return true }
+        for r in n.runs { if !r.classes.is_empty() || uses_var(r.styles) { return true } }
+    }
+    false
+}
+
+/// A canvas in which the copies inside `boards` are ordinary nodes. Existing nodes keep their ids.
+pub fn Doc.opened(d: Doc, boards: Vec<u64>) -> Doc {
+    let out = d.clone()
+    for b in boards { out.open_all(b) }
+    out
+}
+
+/// Like `opened`, with classes and variables worked out into inline styles too.
+pub fn Doc.flat(d: Doc, boards: Vec<u64>) -> Doc {
+    let out = d.opened(boards)
+    for b in boards { out.flatten(b, d.vars) }
+    out
+}
+
+priv fn put_vars(props: Vec<Prop>, vars: Vec<Prop>) -> Vec<Prop> {
+    let out: Vec<Prop> = []
+    for p in props { if sub_vars(p.value, vars, 0) is .Some(v) { out.push(Prop { name: p.name.clone(), value: v }) } }
+    out
+}
+
+priv fn Doc.flatten(mut d: Doc, id: u64, vars: Vec<Prop>) {
+    let st = full_styles(d.classes, d.nodes[id])
+    let scope = vars.clone()
+    for p in st {
+        // `--x: var(--x)` refers to the inherited value.
+        if p.name.starts_with("--") && sub_vars(p.value, vars, 0) is .Some(v) { set_prop(mut scope, p.name, v) }
+    }
+    d.nodes[id].styles = put_vars(st, scope)
+    d.nodes[id].classes.clear()
+    for i in 0..d.nodes[id].runs.len() {
+        let own = class_styles(d.classes, d.nodes[id].runs[i].classes)
+        for p in d.nodes[id].runs[i].styles { set_prop(mut own, p.name, p.value) }
+        d.nodes[id].runs[i].styles = put_vars(own, scope)
+        d.nodes[id].runs[i].classes.clear()
+    }
+    if d.nodes[id].kind is .Svg && d.nodes[id].src.contains("var(") {
+        if sub_vars(d.nodes[id].src, scope, 0) is .Some(s) { d.nodes[id].src = s }
+    }
+    for k in d.nodes[id].kids.clone() { d.flatten(k, scope) }
+}
+
+/// Do two subtrees look the same? Ids do not matter.
+pub fn same_look(a: Doc, i: u64, b: Doc, j: u64) -> bool {
+    let x: view Node = a.nodes[i]
+    let y: view Node = b.nodes[j]
+    if x.kind != y.kind || x.styles != y.styles || x.runs != y.runs || x.src != y.src || x.kids.len() != y.kids.len() { return false }
+    for k in 0..x.kids.len() { if !same_look(a, x.kids[k], b, y.kids[k]) { return false } }
+    true
+}
+
+priv fn Doc.reaches(d: Doc, from: str, goal: str, mut seen: Vec<str>) -> bool {
+    if from == goal { return true }
+    if seen.contains(from) { return false }
+    seen.push(from.clone())
+    let .Some(main) = d.original(from) else { return false }
+    for c in 1..d.nodes.len() {
+        if d.nodes[c].of.is_empty() || !d.inside(c, main) { continue }
+        if d.reaches(d.nodes[c].of, goal, mut seen) { return true }
+    }
+    false
+}
+
+/// The name of a component that contains itself, if there is one.
+pub fn Doc.looping(d: Doc) -> Option<str> {
+    for c in 1..d.nodes.len() {
+        if d.nodes[c].of.is_empty() { continue }
+        let i = d.nodes[c].parent
+        while i != 0 && i != GONE {
+            let name = d.nodes[i].component.clone()
+            if !name.is_empty() {
+                let seen: Vec<str> = []
+                if d.reaches(d.nodes[c].of, name, mut seen) { return .Some(name) }
+            }
+            i = d.nodes[i].parent
+        }
+    }
+    .None
+}
+
+test "variables: fallbacks, nesting and cycles" {
+    let v = parse_inline("--a: red; --b: 1px solid var(--a); --c: var(--d); --d: var(--c)")
+    assert sub_vars("var(--b)", v, 0) == .Some("1px solid red")
+    assert sub_vars("x var(--no, rgb(1, 2, 3)) y", v, 0) == .Some("x rgb(1, 2, 3) y")
+    assert sub_vars("var(--c)", v, 0) is .None && sub_vars("var(--no)", v, 0) is .None
+}
+
+test "stylesheet: rules, lists, comments and what is skipped" {
+    let (vars, classes, skipped) = parse_sheet("/* x { } */ :root{--a:#fff;--gone:} .a, .b{color:red} .a:hover{color:blue} @media print{.c{color:red}} .d{padding:1px}")
+    assert vars.len() == 2 && classes.len() == 3 && classes[2].name == "d"
+    assert skipped == [".a:hover", "@media print"]
+}
+
+test "a fallback works in inline text on a canvas with nothing shared" {
+    let d = Doc.new("t")
+    let (ids, _) = d.import_html("<p>a <b style='color:var(--no, red)'>b</b></p>", 0, [])?
+    assert d.shares()
+    let f = d.flat(ids)
+    assert get_prop(f.nodes[ids[0]].runs[1].styles, "color") == .Some("red")
+}

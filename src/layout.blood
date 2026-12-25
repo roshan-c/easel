@@ -1,0 +1,784 @@
+/// Block, flex, grid and absolute layout.
+namespace easel
+
+@derive(Copy, Eq, Show)
+pub struct Box4 { x: f64 = 0.0, y: f64 = 0.0, w: f64 = 0.0, h: f64 = 0.0 }
+
+@derive(Copy)
+priv struct Seen { aw: f64, fw: f64, fh: f64, w: f64, h: f64 }
+
+/// Results by node id. Boxes are relative to the parent's border box.
+pub struct Layout {
+    styles: Vec<Style>
+    paras: Vec<Para>
+    /// Natural size of images and SVGs, 0 when unknown.
+    natural: Vec<(f64, f64)>
+    boxes: Vec<Box4>
+    lines: Vec<Vec<Line>>
+    priv seen: Vec<Vec<Seen>>
+}
+
+const INF: f64 = 1e18
+/// "Not given" for a forced size.
+const FREE: f64 = -1.0
+
+priv fn known(v: f64) -> bool { v >= 0.0 }
+priv fn whole(v: f64) -> f64 { if v >= INF / 2.0 { std.f64.INFINITY } else { v } }
+
+/// Natural size of an SVG from its attributes or viewBox.
+pub fn svg_size(src: str) -> (f64, f64) {
+    let end = src.find(">") ?? src.len()
+    let els = parse_markup("${src[..end]}>")
+    if els.len() < 2 { return (0.0, 0.0) }
+    let vb = split_top((els[1].attr("viewBox") ?? els[1].attr("viewbox") ?? "").replace(",", " "), ' ')
+    let vw = if vb.len() == 4 { num(vb[2]) ?? 0.0 } else { 0.0 }
+    let vh = if vb.len() == 4 { num(vb[3]) ?? 0.0 } else { 0.0 }
+    let w = parse_px(els[1].attr("width") ?? "", 16.0) ?? 0.0
+    let h = parse_px(els[1].attr("height") ?? "", 16.0) ?? 0.0
+    if w > 0.0 && h > 0.0 { (w, h) }
+    else if w > 0.0 { (w, if vw > 0.0 { w * vh / vw } else { w }) }
+    else if h > 0.0 { (if vh > 0.0 { h * vw / vh } else { h }, h) }
+    else if vw > 0.0 { (vw, vh) } else { (24.0, 24.0) }
+}
+
+pub fn Layout.new(d: Doc) -> Layout {
+    let n = d.nodes.len()
+    let l = Layout { styles: [], paras: [], natural: Vec.filled(n, (0.0, 0.0)), boxes: Vec.filled(n, Box4 {}), lines: [], seen: [] }
+    for _ in 0..n {
+        l.styles.push(Style {})
+        l.paras.push(Para {})
+        l.lines.push([])
+        l.seen.push([])
+    }
+    l
+}
+
+/// Lays out the artboard `id` and everything in it. Its box is placed at its own left and top.
+pub fn Layout.run(mut l: Layout, d: Doc, id: u64, mut fs: Fonts) needs { std.sys.Fs } {
+    l.prepare(d, id, Style {}, mut fs)
+    let s: view Style = l.styles[id]
+    let x = s.inset[3].or_zero(INF)
+    let y = s.inset[0].or_zero(INF)
+    let (w, h) = l.size(d, id, INF, FREE, FREE, false)
+    let _ = l.size(d, id, INF, w, h, true)
+    l.boxes[id] = Box4 { x, y, w, h }
+    l.finish_text(d, id, fs)
+}
+
+priv fn Layout.prepare(mut l: Layout, d: Doc, id: u64, parent: Style, mut fs: Fonts) needs { std.sys.Fs } {
+    let s = compute_style(d.nodes[id].styles, parent)
+    let n: view Node = d.nodes[id]
+    if n.kind is .Text { l.paras[id] = shape(n.runs, s, mut fs) }
+    if n.kind is .Svg { l.natural[id] = svg_size(n.src) }
+    for k in n.kids { l.prepare(d, k, s, mut fs) }
+    l.styles[id] = move s
+}
+
+priv fn Layout.finish_text(mut l: Layout, d: Doc, id: u64, fs: Fonts) {
+    if d.nodes[id].kind is .Text {
+        let s: view Style = l.styles[id]
+        let w = l.boxes[id].w - s.pad[1] - s.pad[3] - s.border[1] - s.border[3]
+        let clamp = s.clamp
+        let dots = s.ellipsis
+        if clamp > 0 && l.lines[id].len() > clamp {
+            l.lines[id].truncate(clamp)
+            ellipsize(l.paras[id], mut l.lines[id][clamp - 1], w, fs)
+        } else if dots {
+            for i in 0..l.lines[id].len() {
+                if l.lines[id][i].w > w + 0.5 { ellipsize(l.paras[id], mut l.lines[id][i], w, fs) }
+            }
+        }
+    }
+    for k in d.nodes[id].kids { l.finish_text(d, k, fs) }
+}
+
+priv fn Style.clamp_w(s: Style, w: f64, aw: f64) -> f64 {
+    let v = w
+    if s.max_w.get(whole(aw)) is .Some(m) { v = v.min(m) }
+    if s.min_w.get(whole(aw)) is .Some(m) { v = v.max(m) }
+    v.max(s.pad[1] + s.pad[3] + s.border[1] + s.border[3])
+}
+
+priv fn Style.clamp_h(s: Style, h: f64, ah: f64) -> f64 {
+    let v = h
+    if s.max_h.get(whole(ah)) is .Some(m) { v = v.min(m) }
+    if s.min_h.get(whole(ah)) is .Some(m) { v = v.max(m) }
+    v.max(s.pad[0] + s.pad[2] + s.border[0] + s.border[2])
+}
+
+/// Border-box size of a node.
+///
+/// `aw` is the width available to it (`INF` when unlimited; percentages resolve against it). `fw` and `fh`
+/// force a size decided by the parent. With `place`, the children's final boxes are written.
+priv fn Layout.size(mut l: Layout, d: Doc, id: u64, aw: f64, fw: f64, fh: f64, place: bool) -> (f64, f64) {
+    if !place {
+        for c in l.seen[id] { if c.aw == aw && c.fw == fw && c.fh == fh { return (c.w, c.h) } }
+    }
+    let s: view Style = l.styles[id]
+    let px = s.pad[1] + s.pad[3] + s.border[1] + s.border[3]
+    let py = s.pad[0] + s.pad[2] + s.border[0] + s.border[2]
+    let w = fw
+    let h = fh
+    if !known(w) && s.w.get(whole(aw)) is .Some(v) { w = s.clamp_w(v, aw) }
+    if !known(h) && s.h.get(std.f64.INFINITY) is .Some(v) { h = s.clamp_h(v, INF) }
+    if s.aspect > 0.0 {
+        if known(w) && !known(h) { h = s.clamp_h(w / s.aspect, INF) }
+        else if known(h) && !known(w) { w = s.clamp_w(h * s.aspect, aw) }
+    }
+    let kind = d.nodes[id].kind
+    if !(known(w) && known(h)) || place {
+        if kind is .Text {
+            let inner = if known(w) { w - px } else { s.clamp_w(aw, aw).min(aw) - px }
+            let nowrap = s.nowrap
+            let ls = break_lines(l.paras[id], inner, nowrap)
+            let (tw, th) = lines_size(ls)
+            let clamp = s.clamp
+            if clamp > 0 && ls.len() > clamp { th = ls[clamp - 1].y + ls[clamp - 1].h }
+            if !known(w) { w = s.clamp_w(tw + px, aw) }
+            if !known(h) { h = s.clamp_h(th + py, INF) }
+            if place { l.lines[id] = move ls }
+        } else if kind is .Frame {
+            let (cw, ch) = match s.display {
+                .Flex => l.flex(d, id, aw, w, h, place)
+                .Grid => l.grid(d, id, aw, w, h, place)
+                _ => l.block(d, id, aw, w, h, place)
+            }
+            let s2: view Style = l.styles[id]
+            if !known(w) { w = s2.clamp_w(cw + px, aw) }
+            if !known(h) { h = s2.clamp_h(ch + py, INF) }
+        } else {
+            let (nw, nh) = l.natural[id]
+            if nw <= 0.0 || nh <= 0.0 { nw = 100.0; nh = 100.0 }
+            if known(w) && !known(h) { h = s.clamp_h((w - px) * nh / nw + py, INF) }
+            else if known(h) && !known(w) { w = s.clamp_w((h - py) * nw / nh + px, aw) }
+            else if !known(w) {
+                w = s.clamp_w(nw + px, aw)
+                h = s.clamp_h((w - px) * nh / nw + py, INF)
+            }
+        }
+    }
+    if place {
+        l.boxes[id].w = w
+        l.boxes[id].h = h
+        l.place_absolute(d, id, w, h)
+    } else { l.seen[id].push(Seen { aw, fw, fh, w, h }) }
+    (w, h)
+}
+
+/// Children that take part in normal flow, in `order`.
+priv fn Layout.flow(l: Layout, d: Doc, id: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let ordered = false
+    for k in d.nodes[id].kids {
+        let s: view Style = l.styles[k]
+        if s.display is .None || s.position is .Absolute { continue }
+        if s.order != 0.0 { ordered = true }
+        out.push(k)
+    }
+    if ordered {
+        // Insertion sort: stable, and the lists are short.
+        for i in 1..out.len() {
+            let j = i
+            while j > 0 && l.styles[out[j - 1]].order > l.styles[out[j]].order {
+                let t = out[j]
+                out[j] = out[j - 1]
+                out[j - 1] = t
+                j -= 1
+            }
+        }
+    }
+    out
+}
+
+/// Records a child's position, applying relative offsets.
+priv fn Layout.put(mut l: Layout, k: u64, x: f64, y: f64, cw: f64, ch: f64) {
+    let s: view Style = l.styles[k]
+    let dx: f64 = 0.0
+    let dy: f64 = 0.0
+    if s.position is .Relative {
+        dx = match s.inset[3].get(cw) { .Some(v) => v, .None => 0.0 - s.inset[1].or_zero(cw) }
+        dy = match s.inset[0].get(ch) { .Some(v) => v, .None => 0.0 - s.inset[2].or_zero(ch) }
+    }
+    l.boxes[k].x = x + dx
+    l.boxes[k].y = y + dy
+}
+
+/// A child's height when a percentage of the parent's known inner height.
+priv fn Layout.pct_h(l: Layout, k: u64, ih: f64) -> f64 {
+    if !known(ih) { return FREE }
+    let s: view Style = l.styles[k]
+    match s.h { .Of { pct, .. } => if pct != 0.0 { s.clamp_h(s.h.or_zero(ih), ih) } else { FREE }, _ => FREE }
+}
+
+priv fn Layout.block(mut l: Layout, d: Doc, id: u64, aw: f64, w: f64, h: f64, place: bool) -> (f64, f64) {
+    let s: view Style = l.styles[id]
+    let px = s.pad[1] + s.pad[3] + s.border[1] + s.border[3]
+    let left = s.pad[3] + s.border[3]
+    let top = s.pad[0] + s.border[0]
+    let ih = if known(h) { h - top - s.pad[2] - s.border[2] } else { FREE }
+    let kids = l.flow(d, id)
+    let iw = w - px
+    if !known(w) {
+        let room = s.clamp_w(aw, aw).min(aw) - px
+        iw = 0.0
+        for k in kids {
+            let c: view Style = l.styles[k]
+            let m = c.margin[1].or_zero(room) + c.margin[3].or_zero(room)
+            iw = iw.max(l.size(d, k, (room - m).max(0.0), FREE, FREE, false).0 + m)
+        }
+    }
+    let y: f64 = 0.0
+    for k in kids {
+        let c: view Style = l.styles[k]
+        let ml = c.margin[3].or_zero(iw)
+        let mr = c.margin[1].or_zero(iw)
+        let auto_l = c.margin[3] is .Auto
+        let auto_r = c.margin[1] is .Auto
+        let mt = c.margin[0].or_zero(iw)
+        let mb = c.margin[2].or_zero(iw)
+        let stretch = c.w is .Auto && !c.inline && !(c.aspect > 0.0 && !c.h.is_auto()) && d.nodes[k].kind is .Frame | .Text
+        let kw = if stretch { c.clamp_w(iw - ml - mr, iw) } else { FREE }
+        let kh = l.pct_h(k, ih)
+        let (cw, ch) = l.size(d, k, iw - ml - mr, kw, kh, false)
+        if !stretch && l.styles[k].w is .Of { .. } {
+            let again = l.size(d, k, iw, FREE, kh, false)
+            cw = again.0
+            ch = again.1
+        }
+        y += mt
+        if place {
+            let _ = l.size(d, k, iw, cw, ch, true)
+            let spare = iw - cw - ml - mr
+            let x = ml + (if auto_l && auto_r { spare.max(0.0) / 2.0 } else if auto_l { spare.max(0.0) }
+                else if c.inline && s.text_align is .Center { spare.max(0.0) / 2.0 } else if c.inline && s.text_align is .End { spare.max(0.0) } else { 0.0 })
+            l.put(k, left + x, top + y, iw, ih)
+        }
+        y += ch + mb
+    }
+    (iw, y)
+}
+
+@derive(Copy)
+priv struct Item {
+    id: u64, base: f64, main: f64, cross: f64, grow: f64, shrink: f64, lo: f64, hi: f64
+    /// Margins before and after on each axis; `a*` marks auto.
+    m0: f64, m1: f64, c0: f64, c1: f64, am0: bool, am1: bool, ac0: bool, ac1: bool
+    align: Align, stretch: bool, frozen: bool = false
+}
+
+/// Offsets for `n` items sharing `spare` space: the start and the extra gap.
+priv fn spread(how: Align, spare: f64, n: u64) -> (f64, f64) {
+    let c = n.to_f64()
+    match how {
+        .Center => (spare / 2.0, 0.0)
+        .End => (spare, 0.0)
+        .Between => if n > 1 && spare > 0.0 { (0.0, spare / (c - 1.0)) } else { (0.0, 0.0) }
+        .Around => if spare > 0.0 { (spare / c / 2.0, spare / c) } else { (spare / 2.0, 0.0) }
+        .Evenly => if spare > 0.0 { (spare / (c + 1.0), spare / (c + 1.0)) } else { (spare / 2.0, 0.0) }
+        _ => (0.0, 0.0)
+    }
+}
+
+/// Distance from the top of a node to its first baseline, given its height.
+priv fn Layout.baseline(l: Layout, d: Doc, id: u64, h: f64) -> f64 {
+    let s: view Style = l.styles[id]
+    let top = s.pad[0] + s.border[0]
+    if d.nodes[id].kind is .Text { return top + l.paras[id].ts[0].above }
+    for k in d.nodes[id].kids {
+        let c: view Style = l.styles[k]
+        if c.display is .None || c.position is .Absolute { continue }
+        return top + l.baseline(d, k, h - top)
+    }
+    h
+}
+
+/// Grows or shrinks the items of one line to fill `room`.
+priv fn resolve(mut items: [Item], room: f64) {
+    let used: f64 = 0.0
+    for it in items { used += it.base }
+    let growing = used < room
+    for i in 0..items.len() {
+        let it = items[i]
+        items[i].main = it.base.max(it.lo).min(it.hi.max(it.lo))
+        items[i].frozen = if growing { it.grow == 0.0 || it.base > it.hi } else { it.shrink == 0.0 || it.base < it.lo }
+    }
+    for _ in 0..items.len() + 1 {
+        let free = room
+        let sum: f64 = 0.0
+        let live = false
+        for it in items {
+            free -= if it.frozen { it.main } else { it.base }
+            if !it.frozen { live = true; sum += if growing { it.grow } else { it.shrink * it.base } }
+        }
+        if !live || sum <= 0.0 { break }
+        if growing && sum < 1.0 { free *= sum }
+        let clamped = false
+        for i in 0..items.len() {
+            let it = items[i]
+            if it.frozen { continue }
+            let share = (if growing { it.grow } else { it.shrink * it.base }) / sum
+            let v = it.base + free * share
+            let c = v.max(it.lo).min(it.hi.max(it.lo))
+            items[i].main = c
+            if (c - v).abs() > 1e-6 { items[i].frozen = true; clamped = true }
+        }
+        if !clamped { break }
+    }
+}
+
+priv fn Layout.flex(mut l: Layout, d: Doc, id: u64, aw: f64, w: f64, h: f64, place: bool) -> (f64, f64) {
+    let s: view Style = l.styles[id]
+    let px = s.pad[1] + s.pad[3] + s.border[1] + s.border[3]
+    let left = s.pad[3] + s.border[3]
+    let top = s.pad[0] + s.border[0]
+    let row = s.row
+    let reverse = s.reverse
+    let wrap = s.wrap
+    let justify = s.justify
+    let align = s.align
+    let mgap = if row { s.col_gap } else { s.row_gap }
+    let cgap = if row { s.row_gap } else { s.col_gap }
+    let ih = if known(h) { h - top - s.pad[2] - s.border[2] } else { FREE }
+    let iw = if known(w) { w - px } else { FREE }
+    // Width the content may use before it has to wrap or shrink.
+    let room = if known(iw) { iw } else { (s.clamp_w(aw, aw).min(aw) - px).max(0.0) }
+    let min_main = if row { 0.0 } else { (s.min_h.or_zero(INF) - top - s.pad[2] - s.border[2]).max(0.0) }
+
+    let kids = l.flow(d, id)
+    let items: Vec<Item> = []
+    for k in kids {
+        let c: view Style = l.styles[k]
+        let ref = if known(iw) { iw } else { room }
+        let mt = c.margin[0].or_zero(ref)
+        let mr = c.margin[1].or_zero(ref)
+        let mb = c.margin[2].or_zero(ref)
+        let ml = c.margin[3].or_zero(ref)
+        let at = c.margin[0] is .Auto
+        let ar = c.margin[1] is .Auto
+        let ab = c.margin[2] is .Auto
+        let al = c.margin[3] is .Auto
+        let how = c.align_self ?? align
+        let cross_auto = if row { !(c.h is .Of { .. }) } else { c.w is .Auto }
+        let boxy = !(d.nodes[k].kind is .Image | .Svg) && c.aspect == 0.0
+        let stretch = how is .Stretch && cross_auto && boxy && !(if row { at || ab } else { al || ar })
+        let kh = l.pct_h(k, ih)
+        let it = Item {
+            id: k, base: 0.0, main: 0.0, cross: 0.0, grow: c.grow, shrink: c.shrink, lo: 0.0, hi: INF,
+            m0: if row { ml } else { mt }, m1: if row { mr } else { mb }, c0: if row { mt } else { ml }, c1: if row { mb } else { mr },
+            am0: if row { al } else { at }, am1: if row { ar } else { ab }, ac0: if row { at } else { al }, ac1: if row { ab } else { ar },
+            align: how, stretch,
+        }
+        if row {
+            let whole_w = if known(iw) { iw } else { INF }
+            if c.max_w.get(whole(whole_w)) is .Some(v) { it.hi = v }
+            let min = c.min_w.get(whole(whole_w))
+            let clips = c.clip
+            let sized = c.w.get(whole(whole_w))
+            it.base = if c.basis.get(whole(whole_w)) is .Some(v) { v.max(c.pad[1] + c.pad[3] + c.border[1] + c.border[3]) }
+                else { l.size(d, k, whole_w, if sized.is_some() { FREE } else { l.max_content(d, k, kh) }, kh, false).0 }
+            it.lo = if min is .Some(v) { v } else if clips { 0.0 } else { -1.0 }
+        } else {
+            if c.max_h.get(whole(if known(ih) { ih } else { INF })) is .Some(v) { it.hi = v }
+            it.lo = c.min_h.or_zero(if known(ih) { ih } else { INF })
+            let clips = c.clip
+            let fixed_min = !c.min_h.is_auto()
+            let basis = c.basis.get(whole(if known(ih) { ih } else { INF }))
+            let cw = if stretch && known(iw) { c.clamp_w(iw - ml - mr, iw) } else { FREE }
+            let natural = l.size(d, k, (room - ml - mr).max(0.0), cw, kh, false)
+            if !known(cw) && l.styles[k].w is .Of { .. } { natural = l.size(d, k, room, FREE, kh, false) }
+            it.cross = natural.0
+            // `flex: 1` in a column of unknown height sizes to its content.
+            it.base = if basis is .Some(v) && (known(ih) || min_main > 0.0) { v } else { natural.1 }
+            // A column item does not shrink below its content.
+            if !clips && !fixed_min { it.lo = if known(kh) || !l.styles[k].h.is_auto() { 0.0 } else { natural.1.min(it.hi) } }
+        }
+        items.push(it)
+    }
+
+    let main_size = if row { iw } else { ih }
+    let limit = if row { room } else if known(ih) { ih } else { INF }
+    // Split into lines.
+    let ends: Vec<u64> = []
+    if wrap {
+        let run: f64 = 0.0
+        let from: u64 = 0
+        for i in 0..items.len() {
+            let need = items[i].base.max(items[i].lo).min(items[i].hi.max(items[i].lo)) + items[i].m0 + items[i].m1
+            if i > from && run + mgap + need > limit + 0.02 { ends.push(i); from = i; run = need }
+            else { run += need + (if i > from { mgap } else { 0.0 }) }
+        }
+    }
+    ends.push(items.len())
+
+    let used_main: f64 = 0.0
+    let used_cross: f64 = 0.0
+    let from: u64 = 0
+    let nlines = ends.len()
+    for li in 0..nlines {
+        let to = ends[li]
+        let count = to - from
+        let fixed = if count > 0 { mgap * (count - 1).to_f64() } else { 0.0 }
+        let want: f64 = fixed
+        for i in from..to {
+            fixed += items[i].m0 + items[i].m1
+            want += items[i].base.max(items[i].lo).min(items[i].hi.max(items[i].lo)) + items[i].m0 + items[i].m1
+        }
+        let avail = if known(main_size) { main_size } else if row { want.min(room) } else { want.max(min_main) }
+        // The automatic minimum is only needed when a row item has to shrink.
+        if row {
+            for i in from..to {
+                if items[i].lo < 0.0 {
+                    items[i].lo = if want > avail + 0.01 && items[i].shrink > 0.0 {
+                        l.min_content(d, items[i].id).min(items[i].base).min(items[i].hi)
+                    } else { 0.0 }
+                }
+            }
+        }
+        resolve(mut items.slice_mut(from, to - from), avail - fixed)
+        let total = fixed
+        for i in from..to { total += items[i].main }
+        used_main = used_main.max(total)
+
+        // Cross sizes.
+        let line_cross: f64 = 0.0
+        let base_max: f64 = 0.0
+        for i in from..to {
+            let it = items[i]
+            if row {
+                let kh = l.pct_h(it.id, ih)
+                items[i].cross = l.size(d, it.id, if known(iw) { iw } else { room }, it.main, kh, false).1
+            } else if !known(iw) || !it.stretch {
+                items[i].cross = it.cross
+            }
+            line_cross = line_cross.max(items[i].cross + it.c0 + it.c1)
+            if row && it.align is .Baseline { base_max = base_max.max(l.baseline(d, it.id, items[i].cross) + it.c0) }
+        }
+        if base_max > 0.0 {
+            for i in from..to {
+                let it = items[i]
+                if it.align is .Baseline { line_cross = line_cross.max(base_max - l.baseline(d, it.id, it.cross) + it.cross + it.c1) }
+            }
+        }
+        let cross_known = if row { ih } else { iw }
+        if nlines == 1 && known(cross_known) { line_cross = cross_known }
+
+        if place {
+            let autos: u64 = 0
+            for i in from..to { if items[i].am0 { autos += 1 }; if items[i].am1 { autos += 1 } }
+            let spare = (if known(main_size) { main_size } else { avail }) - total
+            let (at, extra): (f64, f64) = if autos > 0 { (0.0, 0.0) } else { spread(justify, spare, count) }
+            let share = if autos > 0 { spare.max(0.0) / autos.to_f64() } else { 0.0 }
+            let span = if known(main_size) { main_size } else { avail }
+            for i in from..to {
+                let it = items[i]
+                at += it.m0 + (if it.am0 { share } else { 0.0 })
+                let cross = it.cross
+                if it.stretch {
+                    let c: view Style = l.styles[it.id]
+                    let v = line_cross - it.c0 - it.c1
+                    cross = if row { c.clamp_h(v, ih) } else { c.clamp_w(v, iw) }
+                }
+                let left_over = line_cross - cross - it.c0 - it.c1
+                let off = it.c0 + (if it.ac0 && it.ac1 { left_over / 2.0 } else if it.ac0 { left_over } else if it.ac1 { 0.0 }
+                    else if it.align is .Center { left_over / 2.0 } else if it.align is .End { left_over }
+                    else if it.align is .Baseline && row { base_max - l.baseline(d, it.id, cross) - it.c0 } else { 0.0 })
+                let pos = if reverse { span - at - it.main } else { at }
+                if row {
+                    let _ = l.size(d, it.id, room, it.main, cross, true)
+                    l.put(it.id, left + pos, top + used_cross + off, room, ih)
+                } else {
+                    let _ = l.size(d, it.id, room, cross, it.main, true)
+                    l.put(it.id, left + used_cross + off, top + pos, room, ih)
+                }
+                at += it.main + it.m1 + (if it.am1 { share } else { 0.0 }) + mgap + extra
+            }
+        }
+        used_cross += line_cross + (if li + 1 < nlines { cgap } else { 0.0 })
+        from = to
+    }
+    if row { (used_main, used_cross) } else { (used_cross, used_main) }
+}
+
+/// Width a node takes when nothing limits it.
+priv fn Layout.max_content(mut l: Layout, d: Doc, id: u64, fh: f64) -> f64 { l.size(d, id, INF, FREE, fh, false).0 }
+
+/// Width below which a node's content would overflow: its automatic minimum in a flex row.
+priv fn Layout.min_content(mut l: Layout, d: Doc, id: u64) -> f64 {
+    let c = l.content_min(d, id)
+    let s: view Style = l.styles[id]
+    if s.w.get(std.f64.INFINITY) is .Some(v) { c.min(v) } else { c }
+}
+
+priv fn Layout.content_min(mut l: Layout, d: Doc, id: u64) -> f64 {
+    let kind = d.nodes[id].kind
+    if kind is .Image | .Svg { return l.size(d, id, INF, FREE, FREE, false).0 }
+    let s: view Style = l.styles[id]
+    let px = s.pad[1] + s.pad[3] + s.border[1] + s.border[3]
+    if kind is .Text { return lines_size(break_lines(l.paras[id], 0.0, s.nowrap)).0 + px }
+    let sums = s.display is .Flex && s.row && !s.wrap
+    let gap = s.col_gap
+    let out: f64 = 0.0
+    let first = true
+    for k in l.flow(d, id) {
+        let c: view Style = l.styles[k]
+        let m = c.margin[1].or_zero(0.0) + c.margin[3].or_zero(0.0)
+        let clips = c.clip
+        let v = if c.w.get(std.f64.INFINITY) is .Some(x) { x } else if clips { 0.0 } else { l.content_min(d, k) }
+        let v2 = l.styles[k].clamp_w(v, 0.0) + m
+        if sums { out += v2 + (if first { 0.0 } else { gap }) } else { out = out.max(v2) }
+        first = false
+    }
+    out + px
+}
+
+priv fn Layout.grid(mut l: Layout, d: Doc, id: u64, aw: f64, w: f64, h: f64, place: bool) -> (f64, f64) {
+    let s: view Style = l.styles[id]
+    let px = s.pad[1] + s.pad[3] + s.border[1] + s.border[3]
+    let left = s.pad[3] + s.border[3]
+    let top = s.pad[0] + s.border[0]
+    let ih = if known(h) { h - top - s.pad[2] - s.border[2] } else { FREE }
+    let room = if known(w) { w - px } else { (s.clamp_w(aw, aw).min(aw) - px).max(0.0) }
+    let cg = s.col_gap
+    let rg = s.row_gap
+    let align = s.align
+    let justify = s.justify_items
+    let cols: Vec<Track> = []
+    for t in s.cols {
+        if t is .Fill(min) {
+            let n = if room < INF / 2.0 { ((room + cg) / (min + cg)).floor().max(1.0).min(200.0).to_u64() } else { 1 }
+            for _ in 0..n { cols.push(.Fr(1.0)) }
+        } else { cols.push(t) }
+    }
+    if cols.is_empty() { cols.push(.Fr(1.0)) }
+    let rows = s.rows.clone()
+    let nc = cols.len()
+    let kids = l.flow(d, id)
+
+    // Place items: (node, column, row, column span, row span).
+    let cells: Vec<(u64, u64, u64, u64, u64)> = []
+    let taken: Set<u64> = Set.new()
+    let cur: u64 = 0
+    for k in kids {
+        let c: view Style = l.styles[k]
+        let start = c.col_start
+        let first = if start > 0 { umin(start - 1, nc - 1) } else { 0 }
+        let cs = umin(c.col_span, nc - first)
+        let rs = umin(c.row_span, 100)
+        let r = if c.row_start > 0 { umin(c.row_start - 1, 10_000) } else if start > 0 { cur / nc } else { cur / nc }
+        let col = if start > 0 { first } else if c.row_start > 0 { 0 } else { cur % nc }
+        loop {
+            let fits = col + cs <= nc
+            if fits {
+                for y in r..r + rs { for x in col..col + cs { if taken.contains(y * nc + x) { fits = false } } }
+            }
+            if fits { break }
+            if start > 0 { r += 1 } else { col += 1; if col + cs > nc { col = 0; r += 1 } }
+        }
+        for y in r..r + rs { for x in col..col + cs { let _ = taken.insert(y * nc + x) } }
+        if c.row_start == 0 { cur = r * nc + col + cs }
+        cells.push((k, col, r, cs, rs))
+    }
+
+    // Columns.
+    let cw: Vec<f64> = Vec.filled(nc, 0.0)
+    let frs: f64 = 0.0
+    let autos: f64 = 0.0
+    let used = cg * (nc - 1).to_f64()
+    let bounded = room < INF / 2.0 && known(w)
+    for i in 0..nc {
+        match cols[i] {
+            .Px(v) => cw[i] = v
+            .Pct(v) => cw[i] = if room < INF / 2.0 { v * room } else { 0.0 }
+            .Fr(v) => frs += v
+            _ => {
+                autos += 1.0
+                for c in cells { if c.1 == i && c.3 == 1 { cw[i] = cw[i].max(l.max_content(d, c.0, FREE)) } }
+            }
+        }
+        used += cw[i]
+    }
+    if frs > 0.0 {
+        let share: f64 = (room - used).max(0.0) / frs
+        if !bounded {
+            // Shrink-to-fit: as wide as the widest cell needs, within the room there is.
+            let widest: f64 = 0.0
+            for c in cells { if cols[c.1] is .Fr(v) && c.3 == 1 { widest = widest.max(l.max_content(d, c.0, FREE) / v.max(0.01)) } }
+            share = share.min(widest)
+        }
+        for i in 0..nc { if cols[i] is .Fr(v) { cw[i] = share * v } }
+    } else if autos > 0.0 && bounded {
+        let extra = (room - used) / autos
+        for i in 0..nc { if cols[i] is .Auto { cw[i] = (cw[i] + extra).max(0.0) } }
+    }
+    let xs: Vec<f64> = [0.0]
+    for i in 0..nc { xs.push(xs[i] + cw[i] + cg) }
+
+    // Rows.
+    let nr: u64 = rows.len()
+    for c in cells { nr = umax(nr, c.2 + c.4) }
+    let rh: Vec<f64> = Vec.filled(nr, 0.0)
+    for pass in 0..2 {
+        for c in cells {
+            if (c.4 == 1) != (pass == 0) { continue }
+            let (iw, tall) = l.cell(d, c.0, xs[c.1 + c.3] - xs[c.1] - cg, justify)
+            let _ = iw
+            if c.4 == 1 { rh[c.2] = rh[c.2].max(tall); continue }
+            let have = rg * (c.4 - 1).to_f64()
+            for r in c.2..c.2 + c.4 { have += rh[r] }
+            // A tall item grows the rows it spans evenly.
+            if tall > have { for r in c.2..c.2 + c.4 { rh[r] += (tall - have) / c.4.to_f64() } }
+        }
+    }
+    let fr_rows: f64 = 0.0
+    let used_h = if nr > 0 { rg * (nr - 1).to_f64() } else { 0.0 }
+    let auto_rows: f64 = 0.0
+    for r in 0..nr {
+        let t: Track = if r < rows.len() { rows[r] } else { .Auto }
+        match t {
+            .Px(v) => rh[r] = v
+            .Pct(v) => if known(ih) { rh[r] = v * ih }
+            .Fr(v) => if known(ih) { fr_rows += v; rh[r] = 0.0 }
+            _ => auto_rows += 1.0
+        }
+        used_h += rh[r]
+    }
+    if known(ih) && ih > used_h {
+        for r in 0..nr {
+            let t: Track = if r < rows.len() { rows[r] } else { .Auto }
+            if t is .Fr(v) && fr_rows > 0.0 { rh[r] = (ih - used_h) * v / fr_rows }
+            else if t is .Auto && fr_rows == 0.0 && align is .Stretch { rh[r] += (ih - used_h) / auto_rows }
+        }
+    }
+    let ys: Vec<f64> = [0.0]
+    for r in 0..nr { ys.push(ys[r] + rh[r] + rg) }
+
+    if place {
+        for c in cells {
+            let area_w = xs[c.1 + c.3] - xs[c.1] - cg
+            let area_h = ys[c.2 + c.4] - ys[c.2] - rg
+            let (kw, kh) = l.cell(d, c.0, area_w, justify)
+            let k: view Style = l.styles[c.0]
+            let m = [k.margin[0].or_zero(area_w), k.margin[1].or_zero(area_w), k.margin[2].or_zero(area_w), k.margin[3].or_zero(area_w)]
+            let how = k.align_self ?? align
+            let boxy = !(d.nodes[c.0].kind is .Image | .Svg) && k.aspect == 0.0
+            if k.h is .Of { pct, .. } && pct != 0.0 { kh = k.clamp_h(k.h.or_zero(area_h), area_h) + m[0] + m[2] }
+            else if how is .Stretch && k.h.is_auto() && boxy { kh = k.clamp_h(area_h - m[0] - m[2], area_h) + m[0] + m[2] }
+            let dy = if how is .Center { (area_h - kh) / 2.0 } else if how is .End { area_h - kh } else { 0.0 }
+            let dx = if justify is .Center { (area_w - kw) / 2.0 } else if justify is .End { area_w - kw } else { 0.0 }
+            let _ = l.size(d, c.0, area_w, kw - m[1] - m[3], kh - m[0] - m[2], true)
+            l.put(c.0, left + xs[c.1] + dx + m[3], top + ys[c.2] + dy + m[0], area_w, area_h)
+        }
+    }
+    (xs[nc] - cg, if nr > 0 { ys[nr] - rg } else { 0.0 })
+}
+
+/// Outer size of a grid item in a column `area` wide.
+priv fn Layout.cell(mut l: Layout, d: Doc, k: u64, area: f64, justify: Align) -> (f64, f64) {
+    let c: view Style = l.styles[k]
+    let mx = c.margin[1].or_zero(area) + c.margin[3].or_zero(area)
+    let my = c.margin[0].or_zero(area) + c.margin[2].or_zero(area)
+    let fill = justify is .Stretch && c.w is .Auto && c.aspect * (if c.h.is_auto() { 0.0 } else { 1.0 }) == 0.0
+        && !(d.nodes[k].kind is .Image | .Svg)
+    let fw = if fill { c.clamp_w(area - mx, area) } else { FREE }
+    let (w, h) = l.size(d, k, area, fw, FREE, false)
+    (w + mx, h + my)
+}
+
+/// Places `position: absolute` children against their parent's padding box.
+priv fn Layout.place_absolute(mut l: Layout, d: Doc, id: u64, w: f64, h: f64) {
+    let p: view Style = l.styles[id]
+    let b = p.border
+    let pad_x = p.pad[3]
+    let pad_y = p.pad[0]
+    let cw = w - b[1] - b[3]
+    let ch = h - b[0] - b[2]
+    for k in d.nodes[id].kids {
+        let c: view Style = l.styles[k]
+        if !(c.position is .Absolute) || c.display is .None { continue }
+        let t = c.inset[0].get(ch)
+        let r = c.inset[1].get(cw)
+        let bt = c.inset[2].get(ch)
+        let lf = c.inset[3].get(cw)
+        let mt = c.margin[0].or_zero(cw)
+        let mr = c.margin[1].or_zero(cw)
+        let mb = c.margin[2].or_zero(cw)
+        let ml = c.margin[3].or_zero(cw)
+        let fw = if c.w is .Auto && lf is .Some(a) && r is .Some(z) { c.clamp_w((cw - a - z - ml - mr).max(0.0), cw) } else { FREE }
+        let fh = if c.h is .Of { pct, .. } && pct != 0.0 { c.clamp_h(c.h.or_zero(ch), ch) }
+            else if c.h is .Auto && t is .Some(a) && bt is .Some(z) { c.clamp_h((ch - a - z - mt - mb).max(0.0), ch) } else { FREE }
+        let auto_x = c.margin[1] is .Auto && c.margin[3] is .Auto
+        let auto_y = c.margin[0] is .Auto && c.margin[2] is .Auto
+        let (kw, kh) = l.size(d, k, cw, fw, fh, false)
+        let _ = l.size(d, k, cw, kw, kh, true)
+        let x = if lf is .Some(a) { a + ml } else if r is .Some(z) { cw - z - kw - mr } else { pad_x + ml }
+        let y = if t is .Some(a) { a + mt } else if bt is .Some(z) { ch - z - kh - mb } else { pad_y + mt }
+        if auto_x && lf is .Some(a) && r is .Some(z) { x = a + (cw - a - z - kw) / 2.0 }
+        if auto_y && t is .Some(a) && bt is .Some(z) { y = a + (ch - a - z - kh) / 2.0 }
+        l.boxes[k].x = b[3] + x
+        l.boxes[k].y = b[0] + y
+    }
+}
+
+priv fn lay(html: str) -> (Doc, Layout) needs { std.sys.Fs } fails { EditError, FontError, std.sys.IoError } {
+    let fs = Fonts.open("fonts", [])?
+    let d = Doc.new("t")
+    let (ids, _) = d.import_html(html, 0, [])?
+    let l = Layout.new(d)
+    l.run(d, ids[0], mut fs)
+    (move d, move l)
+}
+
+test "flex row: grow, gap, stretch, centering" {
+    provide { std.sys.Host } {
+        let (_, l) = lay("<div style='display:flex;width:300px;height:100px;padding:10px;gap:20px'><div style='width:50px'></div><div style='flex:1'></div><div style='width:30px;height:20px;align-self:center'></div></div>")?
+        assert l.boxes[2] == Box4 { x: 10.0, y: 10.0, w: 50.0, h: 80.0 }
+        assert l.boxes[3] == Box4 { x: 80.0, y: 10.0, w: 160.0, h: 80.0 }
+        assert l.boxes[4] == Box4 { x: 260.0, y: 40.0, w: 30.0, h: 20.0 }
+    }
+}
+
+test "flex: shrink, wrap, space-between, auto margins" {
+    provide { std.sys.Host } {
+        let (_, a) = lay("<div style='display:flex;width:100px'><div style='width:100px;height:5px'></div><div style='width:100px'></div></div>")?
+        assert a.boxes[2].w == 50.0 && a.boxes[3].x == 50.0 && a.boxes[1].h == 5.0
+        let (_, b) = lay("<div style='display:flex;flex-wrap:wrap;width:100px;gap:10px'><div style='width:60px;height:5px'></div><div style='width:60px;height:7px'></div></div>")?
+        assert b.boxes[3].y == 15.0 && b.boxes[1].h == 22.0
+        let (_, c) = lay("<div style='display:flex;width:100px;justify-content:space-between'><div style='width:10px'></div><div style='width:10px'></div></div>")?
+        assert c.boxes[3].x == 90.0
+        let (_, e) = lay("<div style='display:flex;width:100px'><div style='width:10px'></div><div style='width:10px;margin-left:auto'></div></div>")?
+        assert e.boxes[3].x == 90.0
+    }
+}
+
+test "column: fill, percent and block centering" {
+    provide { std.sys.Host } {
+        let (_, l) = lay("<div style='display:flex;flex-direction:column;width:200px;height:200px'><div style='height:40px'></div><div style='flex:1'><div style='width:50%;height:100%;margin:0 auto'></div></div></div>")?
+        assert l.boxes[3] == Box4 { x: 0.0, y: 40.0, w: 200.0, h: 160.0 }
+        assert l.boxes[4] == Box4 { x: 50.0, y: 0.0, w: 100.0, h: 160.0 }
+    }
+}
+
+test "grid: fr, spans and equal rows" {
+    provide { std.sys.Host } {
+        let (_, l) = lay("<div style='display:grid;grid-template-columns:repeat(3,1fr);gap:10px;width:320px'><div style='height:20px'></div><div style='grid-column:span 2'></div><div style='height:30px'></div></div>")?
+        assert l.boxes[3] == Box4 { x: 110.0, y: 0.0, w: 210.0, h: 20.0 }
+        assert l.boxes[4].y == 30.0 && l.boxes[1].h == 60.0
+    }
+}
+
+test "absolute, text wrapping in a shrinking row" {
+    provide { std.sys.Host } {
+        let (_, l) = lay("<div style='width:100px;height:100px;border:1px solid'><div style='position:absolute;right:5px;bottom:5px;width:10px;height:10px'></div><div style='position:absolute;inset:0'></div></div>")?
+        assert l.boxes[2] == Box4 { x: 84.0, y: 84.0, w: 10.0, h: 10.0 }
+        assert l.boxes[3] == Box4 { x: 1.0, y: 1.0, w: 98.0, h: 98.0 }
+        let (_, t) = lay("<div style='display:flex;width:120px;gap:8px'><div style='width:24px;height:24px;flex-shrink:0'></div><p>some words that wrap</p></div>")?
+        assert t.boxes[2].w == 24.0 && t.boxes[3].x == 32.0 && t.boxes[3].w <= 88.01 && t.lines[3].len() > 1
+    }
+}
+
+test "a pill in block flow hugs its text and follows text-align" {
+    provide { std.sys.Host } {
+        let (_, l) = lay("<div style='width:300px;text-align:center'><h1>Title</h1><span style='padding:2px 8px;width:60px'>New</span></div>")?
+        assert l.boxes[3].w == 60.0 && l.boxes[3].x == 120.0
+    }
+}

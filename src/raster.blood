@@ -1,0 +1,498 @@
+/// Draws a scene to pixels on the CPU.
+namespace easel
+
+/// Premultiplied RGBA.
+pub struct Surface { w: u64, top: u64, h: u64, px: Vec<u8> }
+
+pub fn Surface.new(w: u64, top: u64, h: u64) -> Surface { Surface { w, top, h, px: Vec.filled(w * h * 4, 0u8) } }
+
+/// Coverage over the pixels x0..x1, y0..y1. An empty mask means full coverage.
+priv struct Clip { x0: u64, y0: u64, x1: u64, y1: u64, mask: Vec<u8> = [] }
+
+@derive(Copy)
+priv struct Edge { x0: f64, y0: f64, x1: f64, y1: f64, dir: i32 }
+
+const SUB: u64 = 16
+
+/// Coverage of a set of polygons inside a clip's bounds, as rows of 0..255.
+priv struct Cover { x0: u64, y0: u64, x1: u64, y1: u64, a: Vec<u8> }
+
+priv fn to_px(v: f64, hi: u64) -> u64 { if v <= 0.0 { 0 } else { umin(v.to_u64(), hi) } }
+
+priv fn cover(polys: Vec<Poly>, evenodd: bool, c: Clip) -> Cover {
+    let edges: Vec<Edge> = []
+    let lx: f64 = 1e18
+    let ly: f64 = 1e18
+    let hx: f64 = -1e18
+    let hy: f64 = -1e18
+    for p in polys {
+        let n = p.pts.len()
+        for i in 0..n {
+            let a = p.pts[i]
+            let b = p.pts[(i + 1) % n]
+            if !(a.x.is_finite() && a.y.is_finite()) { return Cover { x0: 0, y0: 0, x1: 0, y1: 0, a: [] } }
+            lx = lx.min(a.x)
+            hx = hx.max(a.x)
+            ly = ly.min(a.y)
+            hy = hy.max(a.y)
+            if a.y < b.y { edges.push(Edge { x0: a.x, y0: a.y, x1: b.x, y1: b.y, dir: 1 }) }
+            else if a.y > b.y { edges.push(Edge { x0: b.x, y0: b.y, x1: a.x, y1: a.y, dir: -1 }) }
+        }
+    }
+    let x0 = umax(to_px(lx.floor(), c.x1), c.x0)
+    let x1 = umin(to_px(hx.ceil(), c.x1), c.x1)
+    let y0 = umax(to_px(ly.floor(), c.y1), c.y0)
+    let y1 = umin(to_px(hy.ceil(), c.y1), c.y1)
+    if edges.is_empty() || x1 <= x0 || y1 <= y0 { return Cover { x0: 0, y0: 0, x1: 0, y1: 0, a: [] } }
+    edges.sort_by { p, q => if p.y0 < q.y0 { .Less } else if p.y0 > q.y0 { .Greater } else { .Equal } }
+    let w = x1 - x0
+    let out = Cover { x0, y0, x1, y1, a: Vec.filled(w * (y1 - y0), 0u8) }
+    let part: Vec<f64> = Vec.filled(w + 2, 0.0)
+    let full: Vec<f64> = Vec.filled(w + 2, 0.0)
+    let active: Vec<u64> = []
+    let next: u64 = 0
+    let hits: Vec<(f64, i32)> = []
+    let bx = x0.to_f64()
+    let bw = w.to_f64()
+    let same = false
+    let before: Vec<u64> = []
+    for y in y0..y1 {
+        let top = y.to_f64()
+        while next < edges.len() && edges[next].y0 < top + 1.0 { active.push(next); next += 1 }
+        active.retain { e => edges[e].y1 > top }
+        if active.is_empty() { same = false; continue }
+        let straight = true
+        for e in active { if edges[e].x0 != edges[e].x1 || edges[e].y0 > top || edges[e].y1 < top + 1.0 { straight = false; break } }
+        if straight && same && active == before {
+            let row = (y - y0) * w
+            out.a.copy_within(row, row - w, w)
+            continue
+        }
+        same = straight
+        if straight { before = active.clone() }
+        let samples = if straight { 1 } else { SUB }
+        let unit = 1.0 / samples.to_f64()
+        for s in 0..samples {
+            let sy = top + (s.to_f64() + 0.5) * unit
+            hits.clear()
+            for i in active {
+                let e = edges[i]
+                if sy < e.y0 || sy >= e.y1 { continue }
+                let x = e.x0 + (sy - e.y0) * (e.x1 - e.x0) / (e.y1 - e.y0) - bx
+                // Insert in order; there are rarely more than a handful.
+                let k = hits.len()
+                hits.push((x, e.dir))
+                while k > 0 && hits[k - 1].0 > x { hits[k] = hits[k - 1]; k -= 1 }
+                hits[k] = (x, e.dir)
+            }
+            let wind: i32 = 0
+            for i in 0..hits.len() {
+                wind += hits[i].1
+                let inside = if evenodd { i % 2 == 0 } else { wind != 0 }
+                if !inside || i + 1 >= hits.len() { continue }
+                let a = hits[i].0.max(0.0).min(bw)
+                let b = hits[i + 1].0.max(0.0).min(bw)
+                if b <= a { continue }
+                let ia = a.to_u64()
+                let ib = b.to_u64()
+                if ia == ib { part[ia] += b - a }
+                else {
+                    part[ia] += (ia + 1).to_f64() - a
+                    full[ia + 1] += 1.0
+                    full[ib] -= 1.0
+                    part[ib] += b - ib.to_f64()
+                }
+            }
+        }
+        let run: f64 = 0.0
+        let row = (y - y0) * w
+        for x in 0..w {
+            run += full[x]
+            out.a[row + x] = ((run + part[x]) * unit * 255.0 + 0.5).min(255.0).to_u8()
+            full[x] = 0.0
+            part[x] = 0.0
+        }
+        full[w] = 0.0
+        part[w] = 0.0
+        full[w + 1] = 0.0
+        part[w + 1] = 0.0
+    }
+    out
+}
+
+priv fn mul255(a: u32, b: u32) -> u32 { let t = a * b + 128; (t + (t >> 8)) >> 8 }
+
+/// Source-over of a premultiplied color scaled by `k`.
+priv fn blend(mut px: Vec<u8>, at: u64, r: u32, g: u32, b: u32, a: u32, k: u32) {
+    let sa = mul255(a, k)
+    if sa == 0 { return }
+    if sa == 255 {
+        px[at] = r.to_u8()
+        px[at + 1] = g.to_u8()
+        px[at + 2] = b.to_u8()
+        px[at + 3] = 255
+        return
+    }
+    let inv = 255 - sa
+    px[at] = std_min(mul255(r, k) + mul255(px[at].to_u32(), inv), 255).to_u8()
+    px[at + 1] = std_min(mul255(g, k) + mul255(px[at + 1].to_u32(), inv), 255).to_u8()
+    px[at + 2] = std_min(mul255(b, k) + mul255(px[at + 2].to_u32(), inv), 255).to_u8()
+    px[at + 3] = std_min(sa + mul255(px[at + 3].to_u32(), inv), 255).to_u8()
+}
+
+pub fn std_min(a: u32, b: u32) -> u32 { if a < b { a } else { b } }
+
+priv fn premul(c: Color) -> [u32; 4] {
+    let a = c.a.max(0.0).min(1.0)
+    [(c.r * a * 255.0 + 0.5).to_u32(), (c.g * a * 255.0 + 0.5).to_u32(), (c.b * a * 255.0 + 0.5).to_u32(), (a * 255.0 + 0.5).to_u32()]
+}
+
+/// The color of a gradient at `t`, interpolated premultiplied as CSS does.
+pub fn stop_color(stops: Vec<Stop>, t: f64) -> Color {
+    let n = stops.len()
+    if n == 0 { return Color { a: 0.0 } }
+    if t <= stops[0].at { return stops[0].color }
+    for i in 1..n {
+        if t <= stops[i].at {
+            let p = stops[i - 1]
+            let q = stops[i]
+            let k = if q.at - p.at < 1e-9 { 1.0 } else { (t - p.at) / (q.at - p.at) }
+            let a = p.color.a + (q.color.a - p.color.a) * k
+            if a <= 0.0 { return Color { a: 0.0 } }
+            let u = (1.0 - k) * p.color.a / a
+            let v = k * q.color.a / a
+            return Color { r: p.color.r * u + q.color.r * v, g: p.color.g * u + q.color.g * v, b: p.color.b * u + q.color.b * v, a }
+        }
+    }
+    stops[n - 1].color
+}
+
+const RAMP: u64 = 1024
+
+priv fn paint_cover(mut s: Surface, cv: Cover, c: Clip, paint: Paint, m: Mat) {
+    let w = cv.x1 - cv.x0
+    let flat: [u32; 4] = [0; 4]
+    let ramp: Vec<[u32; 4]> = []
+    let inv = Mat {}
+    let radial = false
+    match paint {
+        .Solid(col) => flat = premul(col)
+        .Linear { m: gm, stops } | .Radial { m: gm, stops } => {
+            for i in 0..RAMP { ramp.push(premul(stop_color(stops, i.to_f64() / (RAMP - 1).to_f64()))) }
+            inv = m.mul(gm).inverse()
+        }
+    }
+    if paint is .Radial { .. } { radial = true }
+    let masked = !c.mask.is_empty()
+    let cw = c.x1 - c.x0
+    let last = (RAMP - 1).to_f64()
+    let plain = ramp.is_empty() && flat[3] == 255
+    let r8 = flat[0].to_u8()
+    let g8 = flat[1].to_u8()
+    let b8 = flat[2].to_u8()
+    for y in cv.y0..cv.y1 {
+        for x in cv.x0..cv.x1 {
+            if plain && cv.a[(y - cv.y0) * w + x - cv.x0] == 255 && (!masked || c.mask[(y - c.y0) * cw + x - c.x0] == 255) {
+                let at = ((y - s.top) * s.w + x) * 4
+                s.px[at] = r8
+                s.px[at + 1] = g8
+                s.px[at + 2] = b8
+                s.px[at + 3] = 255
+                continue
+            }
+            let k = cv.a[(y - cv.y0) * w + x - cv.x0].to_u32()
+            if k == 0 { continue }
+            if masked { k = mul255(k, c.mask[(y - c.y0) * cw + x - c.x0].to_u32()) }
+            let col = flat
+            if !ramp.is_empty() {
+                let p = inv.apply(x.to_f64() + 0.5, y.to_f64() + 0.5)
+                let t = if radial { (p.x * p.x + p.y * p.y).sqrt() } else { p.x }
+                col = ramp[(t.max(0.0).min(1.0) * last + 0.5).to_u64()]
+            }
+            blend(mut s.px, ((y - s.top) * s.w + x) * 4, col[0], col[1], col[2], col[3], k)
+        }
+    }
+}
+
+priv fn Clip.meet(c: Clip, cv: Cover) -> Clip {
+    let w = cv.x1 - cv.x0
+    let mask = cv.a.clone()
+    let opaque = true
+    for y in cv.y0..cv.y1 {
+        for x in cv.x0..cv.x1 {
+            let i = (y - cv.y0) * w + x - cv.x0
+            if !c.mask.is_empty() { mask[i] = mul255(mask[i].to_u32(), c.mask[(y - c.y0) * (c.x1 - c.x0) + x - c.x0].to_u32()).to_u8() }
+            if mask[i] != 255 { opaque = false }
+        }
+    }
+    if opaque { mask.clear() }
+    Clip { x0: cv.x0, y0: cv.y0, x1: cv.x1, y1: cv.y1, mask }
+}
+
+/// Three box blurs, which is what browsers use to approximate a Gaussian.
+priv fn blur(mut a: Vec<f64>, w: u64, h: u64, sigma: f64) {
+    if sigma < 0.3 { return }
+    let d = (sigma * 3.0 * std.f64.TAU.sqrt() / 4.0 + 0.5).floor().to_u64()
+    let r = umax(d, 1) / 2
+    let tmp: Vec<f64> = Vec.filled(umax(w, h), 0.0)
+    let size = (2 * r + 1).to_f64()
+    for _ in 0..3 {
+        for y in 0..h {
+            let sum: f64 = 0.0
+            for x in 0..umin(r, w) { sum += a[y * w + x] }
+            for x in 0..w {
+                if x + r < w { sum += a[y * w + x + r] }
+                tmp[x] = sum / size
+                if x >= r { sum -= a[y * w + x - r] }
+            }
+            for x in 0..w { a[y * w + x] = tmp[x] }
+        }
+        for x in 0..w {
+            let sum: f64 = 0.0
+            for y in 0..umin(r, h) { sum += a[y * w + x] }
+            for y in 0..h {
+                if y + r < h { sum += a[(y + r) * w + x] }
+                tmp[y] = sum / size
+                if y >= r { sum -= a[(y - r) * w + x] }
+            }
+            for y in 0..h { a[y * w + x] = tmp[y] }
+        }
+    }
+}
+
+/// Blurred alpha of a shadow in a buffer of its own, with the buffer's box in user space.
+pub struct ShadeMask { at: Box4, w: u64, h: u64, a: Vec<u8> }
+
+/// Renders a shadow at `res` pixels per unit. Outer shadows leave the box itself empty.
+pub fn shade_mask(hole: Box4, radii: Radii, sh: Shadow, res: f64) -> ShadeMask {
+    let grow = if sh.inset { 0.0 - sh.spread } else { sh.spread }
+    let shape = rect_path(hole.x + sh.dx - grow, hole.y + sh.dy - grow, hole.w + grow * 2.0, hole.h + grow * 2.0, radii.grow(grow))
+    let pad = (sh.blur * 1.5 + 2.0 / res).ceil()
+    let at = if sh.inset { Box4 { x: hole.x - pad, y: hole.y - pad, w: hole.w + pad * 2.0, h: hole.h + pad * 2.0 } }
+        else { Box4 { x: hole.x + sh.dx - grow - pad, y: hole.y + sh.dy - grow - pad, w: hole.w + (grow + pad) * 2.0, h: hole.h + (grow + pad) * 2.0 } }
+    // Keep huge blurs affordable.
+    let k = res.min((4_000_000.0 / (at.w * at.h).max(1.0)).sqrt())
+    let w = umax((at.w * k).ceil().to_u64(), 1)
+    let h = umax((at.h * k).ceil().to_u64(), 1)
+    if !(at.w > 0.0 && at.h > 0.0) { return ShadeMask { at, w: 1, h: 1, a: [0u8] } }
+    let m = Mat { a: k, d: k, e: 0.0 - at.x * k, f: 0.0 - at.y * k }
+    let all = Clip { x0: 0, y0: 0, x1: w, y1: h }
+    let c = cover(shape.flatten(m, 1.0), false, all)
+    let a: Vec<f64> = Vec.filled(w * h, if sh.inset { 255.0 } else { 0.0 })
+    for y in c.y0..c.y1 {
+        for x in c.x0..c.x1 {
+            let v = c.a[(y - c.y0) * (c.x1 - c.x0) + x - c.x0].to_f64()
+            a[y * w + x] = if sh.inset { 255.0 - v } else { v }
+        }
+    }
+    blur(mut a, w, h, sh.blur / 2.0 * k)
+    let box_cover = cover(rect_path(hole.x, hole.y, hole.w, hole.h, radii).flatten(m, 1.0), false, all)
+    let inside: Vec<f64> = Vec.filled(w * h, 0.0)
+    for y in box_cover.y0..box_cover.y1 {
+        for x in box_cover.x0..box_cover.x1 {
+            inside[y * w + x] = box_cover.a[(y - box_cover.y0) * (box_cover.x1 - box_cover.x0) + x - box_cover.x0].to_f64() / 255.0
+        }
+    }
+    let out: Vec<u8> = Vec.filled(w * h, 0u8)
+    for i in 0..w * h { out[i] = (a[i] * (if sh.inset { inside[i] } else { 1.0 - inside[i] }) + 0.5).to_u8() }
+    ShadeMask { at: Box4 { x: at.x, y: at.y, w: w.to_f64() / k, h: h.to_f64() / k }, w, h, a: move out }
+}
+
+priv struct Layer { m: Mat, clip: Clip, opacity: f64, below: Option<Surface> }
+
+pub struct Raster { s: Surface, priv m: Mat, priv clip: Clip, priv stack: Vec<Layer> }
+
+/// Samples `pix` (straight RGBA, or alpha only with `tint`) into the box `at`.
+priv fn Raster.image(mut r: Raster, pix: [u8], w: u64, h: u64, at: Box4, tint: Option<[u32; 4]>) {
+    if w == 0 || h == 0 { return }
+    let q = r.m.mul(Mat { a: at.w / w.to_f64(), d: at.h / h.to_f64(), e: at.x, f: at.y })
+    let inv = q.inverse()
+    let cv = cover(rect_path(at.x, at.y, at.w, at.h, Radii {}).flatten(r.m, 1.0), false, r.clip)
+    let masked = !r.clip.mask.is_empty()
+    let mw = (w - 1).to_f64()
+    let mh = (h - 1).to_f64()
+    for y in cv.y0..cv.y1 {
+        for x in cv.x0..cv.x1 {
+            let k = cv.a[(y - cv.y0) * (cv.x1 - cv.x0) + x - cv.x0].to_u32()
+            if k == 0 { continue }
+            if masked { k = mul255(k, r.clip.mask[(y - r.clip.y0) * (r.clip.x1 - r.clip.x0) + x - r.clip.x0].to_u32()) }
+            let p = inv.apply(x.to_f64() + 0.5, y.to_f64() + 0.5)
+            let fx = (p.x - 0.5).max(0.0).min(mw)
+            let fy = (p.y - 0.5).max(0.0).min(mh)
+            let ix = fx.to_u64()
+            let iy = fy.to_u64()
+            let tx = fx - ix.to_f64()
+            let ty = fy - iy.to_f64()
+            let jx = umin(ix + 1, w - 1)
+            let jy = umin(iy + 1, h - 1)
+            let ks: [f64; 4] = [(1.0 - tx) * (1.0 - ty), tx * (1.0 - ty), (1.0 - tx) * ty, tx * ty]
+            let ps: [u64; 4] = [iy * w + ix, iy * w + jx, jy * w + ix, jy * w + jx]
+            if tint is .Some(t) {
+                let a: f64 = 0.0
+                for i in 0..4 { a += pix[ps[i]].to_f64() * ks[i] }
+                blend(mut r.s.px, ((y - r.s.top) * r.s.w + x) * 4, t[0], t[1], t[2], t[3], mul255(k, (a + 0.5).to_u32()))
+                continue
+            }
+            let c: [f64; 4] = [0.0; 4]
+            for i in 0..4 {
+                let o = ps[i] * 4
+                let a = pix[o + 3].to_f64() * ks[i]
+                c[0] += pix[o].to_f64() * a / 255.0
+                c[1] += pix[o + 1].to_f64() * a / 255.0
+                c[2] += pix[o + 2].to_f64() * a / 255.0
+                c[3] += a
+            }
+            blend(mut r.s.px, ((y - r.s.top) * r.s.w + x) * 4, (c[0] + 0.5).to_u32(), (c[1] + 0.5).to_u32(), (c[2] + 0.5).to_u32(), (c[3] + 0.5).to_u32(), k)
+        }
+    }
+}
+
+priv fn Raster.fill(mut r: Raster, polys: Vec<Poly>, evenodd: bool, paint: Paint) {
+    let cv = cover(polys, evenodd, r.clip)
+    paint_cover(mut r.s, cv, r.clip, paint, r.m)
+}
+
+/// What an operation needs that is worth making once and sharing between strips.
+priv enum Ready { Nothing, Mask { mask: ShadeMask }, Resized { im: image.Image } }
+
+priv fn prepare(sc: Scene, m0: Mat) -> Vec<Ready> {
+    let out: Vec<Ready> = []
+    let m = m0
+    let stack: Vec<Mat> = []
+    for op in sc.ops {
+        let made = Ready.Nothing
+        match op {
+            .Push { m: by, .. } => { stack.push(m); m = m.mul(by) }
+            .Pop => m = stack.pop() ?? m
+            .Shade { hole, radii, shadow } => made = .Mask(shade_mask(hole, radii, shadow, m.scale_of()))
+            .Picture { src, at } => {
+                let img: view image.Image = sc.pictures[src].img
+                let sx = (m.a.hypot(m.b) * at.w).max(1.0)
+                let sy = (m.c.hypot(m.d) * at.h).max(1.0)
+                // Resample properly when shrinking by a lot; bilinear is enough otherwise.
+                if sx < img.w.to_f64() * 0.75 || sy < img.h.to_f64() * 0.75 {
+                    let small: Option<image.Image> = try image.resize(img, sx.ceil().min(img.w.to_f64()).to_u32(), sy.ceil().min(img.h.to_f64()).to_u32())
+                    if small is .Some(im) { made = .Resized(im.clone()) }
+                }
+            }
+            _ => ()
+        }
+        out.push(move made)
+    }
+    out
+}
+
+priv fn Raster.op(mut r: Raster, op: Op, ready: Ready, sc: Scene, fs: Fonts) {
+    match op {
+        .Fill { path, paint, evenodd } => r.fill(path.flatten(r.m, 1.0), evenodd, paint)
+        .Stroke { path, style, paint } => r.fill(path.stroke(style, r.m), false, paint)
+        .Text { font, size, y, glyphs, paint } => {
+            let f: view Font = fs.loaded[font]
+            let k = size / f.upem
+            if paint is .Solid(_) {
+                // One glyph at a time keeps the edge lists short.
+                let reach = size * r.m.scale_of() * 4.0
+                for g in glyphs {
+                    let at = r.m.apply(g.x, y).y
+                    if at + reach < r.clip.y0.to_f64() || at - reach > r.clip.y1.to_f64() { continue }
+                    let p = Path.new()
+                    f.outline(g.g, r.m.mul(Mat { a: k, d: 0.0 - k, e: g.x, f: y }), mut p)
+                    if !p.verbs.is_empty() { r.fill(p.flatten(Mat {}, 1.0), false, paint) }
+                }
+            } else {
+                let p = Path.new()
+                for g in glyphs { f.outline(g.g, r.m.mul(Mat { a: k, d: 0.0 - k, e: g.x, f: y }), mut p) }
+                r.fill(p.flatten(Mat {}, 1.0), false, paint)
+            }
+        }
+        .Picture { src, at } => {
+            let img: view image.Image = sc.pictures[src].img
+            if ready is .Resized(im) { r.image(im.pixels, im.w.to_u64(), im.h.to_u64(), at, .None); return }
+            r.image(img.pixels, img.w.to_u64(), img.h.to_u64(), at, .None)
+        }
+        .Shade { shadow, .. } => {
+            if ready is .Mask(mask) { r.image(mask.a, mask.w, mask.h, mask.at, .Some(premul(shadow.color))) }
+        }
+        .Push { m, clip, opacity } => {
+            let next = r.m.mul(m)
+            let nc = match clip { .Some(p) => r.clip.meet(cover(p.flatten(next, 1.0), false, r.clip)), .None => r.clip.clone() }
+            let old = std.mem.replace(mut r.clip, move nc)
+            let layer = Layer { m: r.m, clip: move old, opacity, below: .None }
+            if opacity < 1.0 {
+                let w = r.s.w
+                let top = r.s.top
+                let h = r.s.h
+                layer.below = .Some(std.mem.replace(mut r.s, Surface.new(w, top, h)))
+            }
+            r.stack.push(move layer)
+            r.m = next
+        }
+        .Pop => {
+            let top = r.stack.pop() ?? Layer { m: r.m, clip: r.clip.clone(), opacity: 1.0, below: .None }
+            r.m = top.m
+            r.clip = top.clip.clone()
+            if top.below is .Some(b) {
+                let under = b.clone()
+                let k = (top.opacity * 255.0 + 0.5).to_u32()
+                for i in 0..r.s.w * r.s.h {
+                    let o = i * 4
+                    if r.s.px[o + 3] != 0 {
+                        blend(mut under.px, o, r.s.px[o].to_u32(), r.s.px[o + 1].to_u32(), r.s.px[o + 2].to_u32(), r.s.px[o + 3].to_u32(), k)
+                    }
+                }
+                r.s = move under
+            }
+        }
+    }
+}
+
+/// A raster for rows `top..bottom` of the image. Coordinates are the whole image's, so strips meet exactly.
+priv fn Raster.new(w: u64, top: u64, bottom: u64, m: Mat) -> Raster {
+    Raster { s: Surface.new(w, top, bottom - top), m, clip: Clip { x0: 0, y0: top, x1: w, y1: bottom }, stack: [] }
+}
+
+priv fn strip(sc: Scene, ready: Vec<Ready>, fs: Fonts, m: Mat, w: u64, top: u64, bottom: u64) -> Vec<u8> {
+    let r = Raster.new(w, top, bottom, m)
+    for i in 0..sc.ops.len() { r.op(sc.ops[i], ready[i], sc, fs) }
+    let px = move r.s.px
+    for i in 0..px.len() / 4 {
+        let a = px[i * 4 + 3].to_u32()
+        if a == 0 || a == 255 { continue }
+        for k in 0..3 { px[i * 4 + k] = std_min((px[i * 4 + k].to_u32() * 255 + a / 2) / a, 255).to_u8() }
+    }
+    px
+}
+
+const STRIPS: u64 = 16
+const THREADS: u64 = 8
+
+/// Renders the region starting at (x, y) at `scale` pixels per unit. Straight (unpremultiplied) RGBA.
+pub fn render(sc: Scene, x: f64, y: f64, w: f64, h: f64, scale: f64, fs: Fonts) -> image.Image needs { std.tasks.Tasks } {
+    let pw = umax((w * scale).round().to_u64(), 1)
+    let ph = umax((h * scale).round().to_u64(), 1)
+    let m = Mat { a: scale, d: scale, e: 0.0 - x * scale, f: 0.0 - y * scale }
+    let ready = prepare(sc, m)
+    let n = umax(umin(STRIPS, ph / 48), 1)
+    let parts = std.tasks.for_n_bounded(n, THREADS, |i| strip(sc, ready, fs, m, pw, ph * i / n, ph * (i + 1) / n))
+    let px: Vec<u8> = Vec.with_capacity_u8(pw * ph * 4)
+    for part in parts { px.push_bytes(part) }
+    image.Image { w: pw.to_u32(), h: ph.to_u32(), pixels: move px }
+}
+
+test "fills: exact coverage, clips and group opacity" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let fs = Fonts.open("fonts", [])?
+        let red: Color = Color { r: 1.0 }
+        let sc = Scene { ops: [], pictures: [], w: 4.0, h: 4.0 }
+        sc.ops.push(.Fill { path: rect_path(0.5, 0.0, 2.0, 2.0, Radii {}), paint: .Solid(red), evenodd: false })
+        let im = render(sc, 0.0, 0.0, 4.0, 4.0, 1.0, fs)
+        assert im.pixels[3] == 128 && im.pixels[0] == 255 && im.pixels[7] == 255 && im.pixels[11] == 128 && im.pixels[15] == 0
+        let g = Scene { ops: [], pictures: [], w: 4.0, h: 4.0 }
+        g.ops.push(.Push { m: Mat {}, clip: .Some(rect_path(0.0, 0.0, 1.0, 4.0, Radii {})), opacity: 0.5 })
+        g.ops.push(.Fill { path: rect_path(0.0, 0.0, 4.0, 4.0, Radii {}), paint: .Solid(red), evenodd: false })
+        g.ops.push(.Fill { path: rect_path(0.0, 0.0, 4.0, 4.0, Radii {}), paint: .Solid(red), evenodd: false })
+        g.ops.push(.Pop)
+        let im2 = render(g, 0.0, 0.0, 4.0, 4.0, 1.0, fs)
+        assert im2.pixels[3] == 128 && im2.pixels[7] == 0
+    }
+}

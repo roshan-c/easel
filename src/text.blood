@@ -1,0 +1,165 @@
+/// Shaping and line breaking.
+namespace easel
+
+/// Resolved style of one run. Style 0 of a paragraph is the block's own style.
+@derive(Copy)
+pub struct TStyle {
+    font: u64, size: f64, color: Color, spacing: f64, underline: bool, strike: bool
+    /// Extent above and below the baseline, including half the leading.
+    above: f64, below: f64
+}
+
+@derive(Copy)
+pub struct GItem { font: u64, g: u32, cp: u32, adv: f64, ts: u64 }
+
+@derive(Copy)
+pub struct Line { from: u64, to: u64, w: f64, y: f64, h: f64, base: f64, dots: bool = false }
+
+pub struct Para { ts: Vec<TStyle> = [], items: Vec<GItem> = [] }
+
+priv fn text_style(s: Style, mut fs: Fonts) -> TStyle needs { std.sys.Fs } {
+    let font = fs.pick(s.family, s.weight, s.italic)
+    let f: view Font = fs.loaded[font]
+    let k = s.size / f.upem
+    let asc = (f.ascent * k).round()
+    let desc = (0.0 - f.descent * k).round()
+    let lh = match s.line_height { .Normal => asc + desc + f.gap * k, .Mult(v) => v * s.size, .Px(v) => v }
+    let lead = (lh - asc - desc) / 2.0
+    TStyle {
+        font, size: s.size, color: s.color, spacing: s.spacing, underline: s.underline, strike: s.strike,
+        above: asc + lead, below: desc + lead,
+    }
+}
+
+priv fn recase(s: str, how: str) -> str {
+    if how == "uppercase" { return std.text.upper(s) }
+    if how == "lowercase" { return std.text.lower(s) }
+    if how != "capitalize" { return s.clone() }
+    let out = ""
+    let start = true
+    for c in s.chars() {
+        if start && c >= 'a' && c <= 'z' { put_char(mut out, c - 32) } else { put_char(mut out, c) }
+        start = c == ' ' || c == '\n' || c == '-'
+    }
+    out
+}
+
+pub fn shape(runs: Vec<Run>, block: Style, mut fs: Fonts) -> Para needs { std.sys.Fs } {
+    let out = Para { ts: [text_style(block, mut fs)] }
+    let prev_font: u64 = GONE
+    let prev: u32 = 0
+    for r in runs {
+        let rs = compute_style(r.styles, block)
+        let ts = if r.styles.is_empty() { 0 } else { out.ts.push(text_style(rs, mut fs)); out.ts.len() - 1 }
+        let t = out.ts[ts]
+        for c0 in recase(r.text, rs.casing).chars() {
+            let c: u32 = if c0 == '\t' { ' ' } else { c0 }
+            // Variation selectors and joiners have no width of their own.
+            if c == '\r' || c == 0xfe0f || c == 0xfe0e || c == 0x200d || c == 0x200b { continue }
+            if c == '\n' {
+                out.items.push(GItem { font: t.font, g: 0, cp: '\n', adv: 0.0, ts })
+                prev_font = GONE
+                continue
+            }
+            let (font, plain) = fs.find_glyph(t.font, c)
+            let g = if rs.tabular { fs.loaded[font].tabular(plain) } else { plain }
+            let k = t.size / fs.loaded[font].upem
+            if prev_font == font && t.spacing.abs() < t.size * 0.2 {
+                let n = out.items.len() - 1
+                out.items[n].adv += fs.loaded[font].kerning(prev, g) * k
+            }
+            let adv = fs.loaded[font].advance(g) * k + t.spacing
+            if c0 == '\t' { adv *= 4.0 }
+            out.items.push(GItem { font, g, cp: c, adv, ts })
+            prev_font = font
+            prev = g
+        }
+    }
+    out
+}
+
+priv fn is_cjk(c: u32) -> bool { c >= 0x2e80 && c <= 0x9fff || c >= 0xac00 && c <= 0xd7af || c >= 0xf900 && c <= 0xfaff || c >= 0xff00 && c <= 0xffef }
+
+/// Breaks a paragraph into lines no wider than `width` where words allow.
+pub fn break_lines(p: Para, width: f64, nowrap: bool) -> Vec<Line> {
+    let out: Vec<Line> = []
+    let n = p.items.len()
+    let from: u64 = 0
+    let y: f64 = 0.0
+    while from <= n {
+        let w: f64 = 0.0
+        let i = from
+        // Best break so far: the end of the visible text, where the next line starts, and the width.
+        let brk: Option<(u64, u64, f64)> = .None
+        let end: (u64, u64, f64) = (n, n + 1, 0.0)
+        // Width up to the last visible glyph.
+        let vis: f64 = 0.0
+        let vis_at = from
+        loop {
+            if i >= n { end = (vis_at, n + 1, vis); break }
+            let it = p.items[i]
+            if it.cp == '\n' { end = (vis_at, i + 1, vis); break }
+            if it.cp == ' ' {
+                brk = .Some((vis_at, i + 1, vis))
+                w += it.adv
+            } else {
+                if !nowrap && w + it.adv - p.ts[it.ts].spacing > width + 0.02 && brk is .Some(b) {
+                    end = b
+                    break
+                }
+                w += it.adv
+                vis = w
+                vis_at = i + 1
+                if it.cp == '-' || it.cp == 0x2014 || is_cjk(it.cp) { brk = .Some((vis_at, i + 1, vis)) }
+            }
+            i += 1
+        }
+        let above = p.ts[0].above
+        let below = p.ts[0].below
+        for k in from..umax(end.0, from) {
+            above = above.max(p.ts[p.items[k].ts].above)
+            below = below.max(p.ts[p.items[k].ts].below)
+        }
+        out.push(Line { from, to: umax(end.0, from), w: end.2, y, h: above + below, base: y + above })
+        y += above + below
+        // A trailing newline still opens an empty line only when text follows it.
+        if end.1 >= n { break }
+        from = end.1
+    }
+    out
+}
+
+pub fn lines_size(ls: Vec<Line>) -> (f64, f64) {
+    let w: f64 = 0.0
+    let h: f64 = 0.0
+    for l in ls { w = w.max(l.w); h = l.y + l.h }
+    (w, h)
+}
+
+/// Cuts a line so that it and an ellipsis fit in `width`.
+pub fn ellipsize(p: Para, mut l: Line, width: f64, fs: Fonts) {
+    let t = p.ts[0]
+    let f: view Font = fs.loaded[t.font]
+    let room = width - f.advance(f.glyph(0x2026)) * t.size / f.upem
+    let w: f64 = 0.0
+    let to = l.from
+    while to < l.to && w + p.items[to].adv <= room { w += p.items[to].adv; to += 1 }
+    while to > l.from && p.items[to - 1].cp == ' ' { to -= 1; w -= p.items[to].adv }
+    l.to = to
+    l.w = width
+    l.dots = true
+}
+
+test "wrapping keeps words whole and drops trailing spaces" {
+    provide { std.sys.Host } {
+        let fs = Fonts.open("fonts", [])?
+        let p = shape([Run { text: "hello wide world\nend" }], Style {}, mut fs)
+        let one = break_lines(p, 1e9, false)
+        assert one.len() == 2 && one[0].to == 16
+        let hello = break_lines(p, 60.0, false)
+        assert hello.len() == 4 && hello[0].to == 5 && hello[1].from == 6
+        let tight = break_lines(p, 0.0, false)
+        assert tight.len() == 4
+        assert break_lines(p, 0.0, true).len() == 2
+    }
+}

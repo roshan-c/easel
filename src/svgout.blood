@@ -1,0 +1,117 @@
+/// Writes a scene as a standalone SVG. Text becomes outlines, so it looks the same everywhere.
+namespace easel
+
+priv fn svg_num(mut s: str, v: f64) { std.text.push_f64_trimmed(mut s, if v.abs() < 0.0005 { 0.0 } else { v }, 3) }
+
+priv fn n(v: f64) -> str { let s = ""; svg_num(mut s, v); s }
+
+priv fn path_data(p: Path) -> str {
+    let s = ""
+    let at: u64 = 0
+    for v in p.verbs {
+        let c: u64 = if v == V_CUBIC { 3 } else if v == V_CLOSE { 0 } else { 1 }
+        s.push(if v == V_MOVE { "M" } else if v == V_LINE { "L" } else if v == V_CUBIC { "C" } else { "Z" })
+        for i in at..at + c {
+            if i > at { s.push(" ") }
+            svg_num(mut s, p.pts[i].x)
+            s.push(" ")
+            svg_num(mut s, p.pts[i].y)
+        }
+        at += c
+    }
+    s
+}
+
+priv fn css_color(c: Color) -> str {
+    "rgb(${(c.r * 255.0).round().to_i64()} ${(c.g * 255.0).round().to_i64()} ${(c.b * 255.0).round().to_i64()})"
+}
+
+priv fn mat_attr(m: Mat) -> str {
+    let s = "matrix("
+    for v in [m.a, m.b, m.c, m.d, m.e, m.f] { std.text.push_f64_trimmed(mut s, v, 6); s.push(" ") }
+    s.push(")")
+    s
+}
+
+/// A `fill` or `stroke` attribute, adding a gradient definition when needed.
+priv fn svg_paint_attr(p: Paint, name: str, mut defs: str, mut next: u64) -> str {
+    match p {
+        .Solid(c) => "$name=\"${css_color(c)}\"${if c.a < 0.999 { " $name-opacity=\"${n(c.a)}\"" } else { "" }}"
+        .Linear { m, stops } | .Radial { m, stops } => {
+            let id = "g$next"
+            next += 1
+            let tag = if p is .Radial { .. } { "radialGradient" } else { "linearGradient" }
+            let at = if p is .Radial { .. } { "cx=\"0\" cy=\"0\" r=\"1\"" } else { "x1=\"0\" y1=\"0\" x2=\"1\" y2=\"0\"" }
+            defs.push("<$tag id=\"$id\" gradientUnits=\"userSpaceOnUse\" $at gradientTransform=\"${mat_attr(m)}\">")
+            for st in stops { defs.push("<stop offset=\"${n(st.at)}\" stop-color=\"${css_color(st.color)}\" stop-opacity=\"${n(st.color.a)}\"/>") }
+            defs.push("</$tag>")
+            "$name=\"url(#$id)\""
+        }
+    }
+}
+
+pub fn scene_svg(sc: Scene, x: f64, y: f64, w: f64, h: f64, fs: Fonts) -> str fails { image.Error } {
+    let defs = ""
+    let next: u64 = 0
+    let s = ""
+    for op in sc.ops {
+        match op {
+            .Fill { path, paint, evenodd } => {
+                let a = svg_paint_attr(paint, "fill", mut defs, mut next)
+                s.push("<path $a${if evenodd { " fill-rule=\"evenodd\"" } else { "" }} d=\"${path_data(path)}\"/>\n")
+            }
+            .Stroke { path, style, paint } => {
+                let a = svg_paint_attr(paint, "stroke", mut defs, mut next)
+                s.push("<path fill=\"none\" $a stroke-width=\"${n(style.width)}\"")
+                s.push(" stroke-linecap=\"${match style.cap { .Butt => "butt", .Round => "round", .Square => "square" }}\"")
+                s.push(" stroke-linejoin=\"${match style.join { .Miter => "miter", .Round => "round", .Bevel => "bevel" }}\"")
+                if !style.dash.is_empty() {
+                    s.push(" stroke-dasharray=\"")
+                    for d in style.dash { s.push("${n(d)} ") }
+                    s.push("\"")
+                }
+                s.push(" d=\"${path_data(path)}\"/>\n")
+            }
+            .Text { font, size, y: base, glyphs, paint } => {
+                let f: view Font = fs.loaded[font]
+                let k = size / f.upem
+                let p = Path.new()
+                for g in glyphs { f.outline(g.g, Mat { a: k, d: 0.0 - k, e: g.x, f: base }, mut p) }
+                let a = svg_paint_attr(paint, "fill", mut defs, mut next)
+                s.push("<path $a d=\"${path_data(p)}\"/>\n")
+            }
+            .Picture { src, at } => {
+                let pic: view Picture = sc.pictures[src]
+                s.push("<image x=\"${n(at.x)}\" y=\"${n(at.y)}\" width=\"${n(at.w)}\" height=\"${n(at.h)}\" preserveAspectRatio=\"none\" href=\"data:")
+                if pic.jpeg is .Some(b) { s.push("image/jpeg;base64,${std.enc.base64_str(b, .Standard)}") }
+                else { s.push("image/png;base64,${std.enc.base64_str(image.png_encode(pic.img)?, .Standard)}") }
+                s.push("\"/>\n")
+            }
+            .Shade { hole, radii, shadow } => {
+                let mask = shade_mask(hole, radii, shadow, 2.0)
+                let px: Vec<u8> = Vec.with_capacity(mask.a.len() * 4)
+                for a in mask.a {
+                    px.push((shadow.color.r * 255.0 + 0.5).to_u8())
+                    px.push((shadow.color.g * 255.0 + 0.5).to_u8())
+                    px.push((shadow.color.b * 255.0 + 0.5).to_u8())
+                    px.push((a.to_f64() * shadow.color.a + 0.5).to_u8())
+                }
+                let png = image.png_encode(image.Image { w: mask.w.to_u32(), h: mask.h.to_u32(), pixels: move px })?
+                s.push("<image x=\"${n(mask.at.x)}\" y=\"${n(mask.at.y)}\" width=\"${n(mask.at.w)}\" height=\"${n(mask.at.h)}\" preserveAspectRatio=\"none\" href=\"data:image/png;base64,${std.enc.base64_str(png, .Standard)}\"/>\n")
+            }
+            .Push { m, clip, opacity } => {
+                s.push("<g")
+                if m != (Mat {}) { s.push(" transform=\"${mat_attr(m)}\"") }
+                if opacity < 1.0 { s.push(" opacity=\"${n(opacity)}\"") }
+                if clip is .Some(c) {
+                    defs.push("<clipPath id=\"c$next\"><path d=\"${path_data(c)}\"/></clipPath>")
+                    s.push(" clip-path=\"url(#c$next)\"")
+                    next += 1
+                }
+                s.push(">\n")
+            }
+            .Pop => s.push("</g>\n")
+        }
+    }
+    "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"${n(w)}\" height=\"${n(h)}\" viewBox=\"${n(x)} ${n(y)} ${n(w)} ${n(h)}\">\n<defs>$defs</defs>\n$s</svg>\n"
+}

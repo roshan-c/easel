@@ -1,0 +1,302 @@
+/// Turns laid-out nodes into a flat list of drawing operations that every output format shares.
+namespace easel
+
+pub struct Glyph { g: u32, cp: u32, x: f64, adv: f64 }
+
+pub enum Op {
+    Fill { path: Path, paint: Paint, evenodd: bool }
+    Stroke { path: Path, style: StrokeStyle, paint: Paint }
+    /// One font, one size, one baseline.
+    Text { font: u64, size: f64, y: f64, glyphs: Vec<Glyph>, paint: Paint }
+    Picture { src: u64, at: Box4 }
+    /// A blurred rounded rectangle. Outer shadows are cut out of `hole`; inset shadows stay inside it.
+    Shade { hole: Box4, radii: Radii, shadow: Shadow }
+    Push { m: Mat, clip: Option<Path>, opacity: f64 }
+    Pop
+}
+
+pub struct Picture { path: str, img: image.Image, jpeg: Option<Vec<u8>> }
+
+pub struct Scene { ops: Vec<Op>, pictures: Vec<Picture>, w: f64, h: f64 }
+
+priv fn solid(c: Color) -> Paint { .Solid(c) }
+
+pub fn Paint.clone_of(p: Paint) -> Paint { p.clone() }
+
+pub fn Style.radii(s: Style, w: f64, h: f64) -> Radii {
+    let r = w.min(h)
+    let one = [s.radius[0].or_zero(r), s.radius[1].or_zero(r), s.radius[2].or_zero(r), s.radius[3].or_zero(r)]
+    Radii { tl: one[0], tr: one[1], br: one[2], bl: one[3] }
+}
+
+pub struct Builder { scene: Scene, l: Layout, bad_images: Vec<str> }
+
+/// Resolves an image source against `base` and loads it once.
+priv fn Builder.picture(mut b: Builder, src: str, base: str) -> Option<u64> needs { std.sys.Fs } {
+    for i in 0..b.scene.pictures.len() { if b.scene.pictures[i].path == src { return .Some(i) } }
+    let bytes: Vec<u8> = []
+    if src.starts_with("data:") {
+        let at = src.find("base64,") ?? src.len()
+        if at < src.len() { bytes = std.enc.base64_decode_vec(src[at + 7..].trim(), .Standard) ?? [] }
+    } else {
+        let p = src.replace("file://", "")
+        bytes = std.sys.Fs.read(if p.starts_with("/") { p } else { std.path.join(base, p) }) ?? []
+    }
+    let img: Option<image.Image> = try image.decode(bytes, image.Caps.default())
+    match move img {
+        .Some(im) => {
+            let is_jpeg = bytes.len() > 3 && bytes[0] == 0xff && bytes[1] == 0xd8
+            b.scene.pictures.push(Picture { path: src.clone(), img: im, jpeg: if is_jpeg { .Some(move bytes) } else { .None } })
+            .Some(b.scene.pictures.len() - 1)
+        }
+        .None => {
+            if !b.bad_images.contains(src) { b.bad_images.push(src.clone()) }
+            .None
+        }
+    }
+}
+
+/// Loads every image used under `id` so layout knows natural sizes.
+priv fn Builder.load_images(mut b: Builder, d: Doc, id: u64, base: str) needs { std.sys.Fs } {
+    if d.nodes[id].kind is .Image {
+        if b.picture(d.nodes[id].src, base) is .Some(i) {
+            b.l.natural[id] = (b.scene.pictures[i].img.w.to_f64(), b.scene.pictures[i].img.h.to_f64())
+        }
+    }
+    for k in d.nodes[id].kids { b.load_images(d, k, base) }
+}
+
+pub fn Builder.new(d: Doc) -> Builder {
+    Builder { scene: Scene { ops: [], pictures: [], w: 0.0, h: 0.0 }, l: Layout.new(d), bad_images: [] }
+}
+
+/// Lays out the artboard `id`.
+pub fn Builder.layout(mut b: Builder, d: Doc, id: u64, base: str, mut fs: Fonts) needs { std.sys.Fs } {
+    b.load_images(d, id, base)
+    b.l.run(d, id, mut fs)
+}
+
+priv fn Builder.push(mut b: Builder, move op: Op) { b.scene.ops.push(move op) }
+
+priv fn rect_path(x: f64, y: f64, w: f64, h: f64, r: Radii) -> Path {
+    let p = Path.new()
+    p.rrect(x, y, w, h, r)
+    p
+}
+
+/// Draws node `id` with its border box at (x, y).
+pub fn Builder.draw(mut b: Builder, d: Doc, id: u64, x: f64, y: f64, base: str, fs: Fonts) needs { std.sys.Fs } {
+    let s = b.l.styles[id].clone()
+    let w = b.l.boxes[id].w
+    let h = b.l.boxes[id].h
+    if s.display is .None || s.opacity <= 0.0 { return }
+    let grouped = !s.transform.is_empty() || s.opacity < 1.0
+    if grouped {
+        let m = Mat.shift(x + w / 2.0, y + h / 2.0)
+        for t in s.transform {
+            m = match t {
+                .Move { x: tx, y: ty } => m.mul(Mat.shift(tx.or_zero(w), ty.or_zero(h)))
+                .Linear(n) => m.mul(n)
+            }
+        }
+        b.push(.Push { m: m.mul(Mat.shift(0.0 - x - w / 2.0, 0.0 - y - h / 2.0)), clip: .None, opacity: s.opacity })
+    }
+    let r = s.radii(w, h)
+    let at = Box4 { x, y, w, h }
+    if !s.hidden { b.draw_box(s, at, r, base) }
+    let ix = x + s.border[3]
+    let iy = y + s.border[0]
+    let iw = w - s.border[1] - s.border[3]
+    let ih = h - s.border[0] - s.border[2]
+    let inner = Radii {
+        tl: (r.tl - s.border[0].max(s.border[3])).max(0.0), tr: (r.tr - s.border[0].max(s.border[1])).max(0.0),
+        br: (r.br - s.border[2].max(s.border[1])).max(0.0), bl: (r.bl - s.border[2].max(s.border[3])).max(0.0),
+    }
+    if s.clip && !d.nodes[id].kids.is_empty() { b.push(.Push { m: Mat {}, clip: .Some(rect_path(ix, iy, iw, ih, inner)), opacity: 1.0 }) }
+    let cx = ix + s.pad[3]
+    let cy = iy + s.pad[0]
+    let cw = iw - s.pad[1] - s.pad[3]
+    let ch = ih - s.pad[0] - s.pad[2]
+    if !s.hidden {
+        match d.nodes[id].kind {
+            .Text => b.draw_text(s, id, cx, cy, cw, ch, at, fs)
+            .Image => {
+                match b.picture(d.nodes[id].src, base) {
+                    .Some(i) => {
+                        let nw = b.scene.pictures[i].img.w.to_f64()
+                        let nh = b.scene.pictures[i].img.h.to_f64()
+                        b.draw_picture(i, fit_box(s.fit, s.fit_pos, nw, nh, Box4 { x: cx, y: cy, w: cw, h: ch }), rect_path(cx, cy, cw, ch, inner))
+                    }
+                    // A visible placeholder beats a silent gap.
+                    .None => {
+                        b.push(.Fill { path: rect_path(x, y, w, h, r), paint: solid(rgb_hex(0xe5e7eb)), evenodd: false })
+                        let cross = Path.new()
+                        cross.move_to(x, y)
+                        cross.line_to(x + w, y + h)
+                        cross.move_to(x + w, y)
+                        cross.line_to(x, y + h)
+                        b.push(.Stroke { path: cross, style: StrokeStyle {}, paint: solid(rgb_hex(0x9ca3af)) })
+                    }
+                }
+            }
+            .Svg => draw_svg(mut b.scene.ops, d.nodes[id].src, Box4 { x: cx, y: cy, w: cw, h: ch }, s)
+            .Frame => ()
+        }
+    }
+    // Paint order: negative z, in flow, then positioned by z.
+    let kids: Vec<(f64, u64)> = []
+    for k in d.nodes[id].kids {
+        let c: view Style = b.l.styles[k]
+        kids.push((if c.z != 0.0 { c.z + (if c.z > 0.0 { 1.0 } else { 0.0 }) } else if c.position is .Static { 0.0 } else { 0.5 }, k))
+    }
+    kids.sort_by { p, q => if p.0 < q.0 { .Less } else if p.0 > q.0 { .Greater } else { p.1.cmp(q.1) } }
+    let order: Vec<u64> = []
+    for k in kids { order.push(k.1) }
+    for k in order {
+        let kb = b.l.boxes[k]
+        b.draw(d, k, x + kb.x, y + kb.y, base, fs)
+    }
+    if s.clip && !d.nodes[id].kids.is_empty() { b.push(.Pop) }
+    if grouped { b.push(.Pop) }
+}
+
+priv fn Builder.draw_picture(mut b: Builder, i: u64, at: Box4, clip: Path) {
+    b.push(.Push { m: Mat {}, clip: .Some(clip.clone()), opacity: 1.0 })
+    b.push(.Picture { src: i, at })
+    b.push(.Pop)
+}
+
+/// Where an image of size (nw, nh) lands in box `r`.
+priv fn fit_box(fit: Fit, spot: [Len; 2], nw: f64, nh: f64, r: Box4) -> Box4 {
+    let k = match fit {
+        .Fill => { return r }
+        .Cover => (r.w / nw).max(r.h / nh)
+        .Contain => (r.w / nw).min(r.h / nh)
+        .None => 1.0
+    }
+    Box4 { x: r.x + spot[0].or_zero(r.w - nw * k), y: r.y + spot[1].or_zero(r.h - nh * k), w: nw * k, h: nh * k }
+}
+
+priv fn Builder.draw_box(mut b: Builder, s: Style, at: Box4, r: Radii, base: str) needs { std.sys.Fs } {
+    let shadows = s.shadows.clone()
+    shadows.reverse()
+    for sh in shadows { if !sh.inset && sh.color.a > 0.0 { b.push(.Shade { hole: at, radii: r, shadow: sh }) } }
+    if !s.clip_text {
+        if s.bg is .Some(c) && c.a > 0.0 { b.push(.Fill { path: rect_path(at.x, at.y, at.w, at.h, r), paint: solid(c), evenodd: false }) }
+        for i in 0..s.layers.len() {
+            let layer: view Bg = s.layers[s.layers.len() - 1 - i]
+            if layer is .Image(src) {
+                if b.picture(src.clone(), base) is .Some(p) {
+                    let nw = b.scene.pictures[p].img.w.to_f64()
+                    let nh = b.scene.pictures[p].img.h.to_f64()
+                    b.draw_picture(p, fit_box(s.bg_fit, s.bg_pos, nw, nh, at), rect_path(at.x, at.y, at.w, at.h, r))
+                }
+            } else if bg_paint(layer, at.x, at.y, at.w, at.h) is .Some(paint) {
+                b.push(.Fill { path: rect_path(at.x, at.y, at.w, at.h, r), paint, evenodd: false })
+            }
+        }
+    }
+    for sh in shadows { if sh.inset && sh.color.a > 0.0 { b.push(.Shade { hole: at, radii: r, shadow: sh }) } }
+    b.draw_border(s, at, r)
+}
+
+priv fn Builder.draw_border(mut b: Builder, s: Style, at: Box4, r: Radii) {
+    let bw = s.border
+    if bw[0] + bw[1] + bw[2] + bw[3] <= 0.0 { return }
+    let col: [Color; 4] = [s.border_color[0] ?? s.color, s.border_color[1] ?? s.color, s.border_color[2] ?? s.color, s.border_color[3] ?? s.color]
+    let same_w = bw[0] == bw[1] && bw[1] == bw[2] && bw[2] == bw[3]
+    let same_c = col[0] == col[1] && col[1] == col[2] && col[2] == col[3]
+    if same_w && (s.border_dash == "dashed" || s.border_dash == "dotted") {
+        let t = bw[0]
+        let dotted = s.border_dash == "dotted"
+        let p = rect_path(at.x + t / 2.0, at.y + t / 2.0, at.w - t, at.h - t, r.grow(0.0 - t / 2.0))
+        let style = StrokeStyle { width: t, cap: if dotted { .Round } else { .Butt }, dash: if dotted { [0.01, t * 2.0] } else { [t * 3.0, t * 2.0] } }
+        b.push(.Stroke { path: p, style, paint: solid(col[0]) })
+        return
+    }
+    let ix = at.x + bw[3]
+    let iy = at.y + bw[0]
+    let iw = at.w - bw[1] - bw[3]
+    let ih = at.h - bw[0] - bw[2]
+    let inner = Radii {
+        tl: (r.tl - bw[0].max(bw[3])).max(0.0), tr: (r.tr - bw[0].max(bw[1])).max(0.0),
+        br: (r.br - bw[2].max(bw[1])).max(0.0), bl: (r.bl - bw[2].max(bw[3])).max(0.0),
+    }
+    let ring = rect_path(at.x, at.y, at.w, at.h, r)
+    ring.rrect(ix, iy, iw, ih, inner)
+    // Edges without width have no color to disagree about.
+    let first: Option<Color> = .None
+    let uniform = same_c
+    if !same_c {
+        uniform = true
+        for i in 0..4 {
+            if bw[i] <= 0.0 { continue }
+            if first is .Some(c) { if c != col[i] { uniform = false } } else { first = .Some(col[i]) }
+        }
+    }
+    if uniform {
+        let c = first ?? col[0]
+        if c.a > 0.0 { b.push(.Fill { path: ring, paint: solid(c), evenodd: true }) }
+        return
+    }
+    // Clip each edge to its mitred quarter.
+    let x2 = at.x + at.w
+    let y2 = at.y + at.h
+    let ix2 = ix + iw
+    let iy2 = iy + ih
+    for i in 0..4 {
+        if bw[i] <= 0.0 || col[i].a <= 0.0 { continue }
+        let q = Path.new()
+        if i == 0 { q.move_to(at.x, at.y); q.line_to(x2, at.y); q.line_to(ix2 - inner.tr, iy + inner.tr); q.line_to(ix + inner.tl, iy + inner.tl) }
+        else if i == 1 { q.move_to(x2, at.y); q.line_to(x2, y2); q.line_to(ix2 - inner.br, iy2 - inner.br); q.line_to(ix2 - inner.tr, iy + inner.tr) }
+        else if i == 2 { q.move_to(x2, y2); q.line_to(at.x, y2); q.line_to(ix + inner.bl, iy2 - inner.bl); q.line_to(ix2 - inner.br, iy2 - inner.br) }
+        else { q.move_to(at.x, y2); q.line_to(at.x, at.y); q.line_to(ix + inner.tl, iy + inner.tl); q.line_to(ix + inner.bl, iy2 - inner.bl) }
+        q.close()
+        b.push(.Push { m: Mat {}, clip: .Some(q), opacity: 1.0 })
+        b.push(.Fill { path: ring.clone(), paint: solid(col[i]), evenodd: true })
+        b.push(.Pop)
+    }
+}
+
+priv fn Builder.draw_text(mut b: Builder, s: Style, id: u64, x: f64, y: f64, w: f64, h: f64, at: Box4, fs: Fonts) {
+    let shade: Option<Paint> = .None
+    if s.clip_text && !s.layers.is_empty() { shade = bg_paint(s.layers[0], at.x, at.y, at.w, at.h) }
+    let lines = b.l.lines[id].clone()
+    let (_, th) = lines_size(lines)
+    // Single-line controls center their text, as browsers do for buttons and inputs.
+    let tag_centers = s.h is .Of { .. } && s.display is .Flex
+    let oy = if tag_centers && s.align is .Center { (h - th) / 2.0 } else { 0.0 }
+    let how = if s.display is .Flex && !(s.justify is .Start) { s.justify } else { s.text_align }
+    for ln in lines {
+        let ox = match how { .Center => (w - ln.w) / 2.0, .End => w - ln.w, _ => 0.0 }
+        let pen = x + ox
+        let base = y + oy + ln.base
+        let i = ln.from
+        while i < ln.to {
+            let first = b.l.paras[id].items[i]
+            let t = b.l.paras[id].ts[first.ts]
+            let start = pen
+            let glyphs: Vec<Glyph> = []
+            while i < ln.to {
+                let it = b.l.paras[id].items[i]
+                if it.font != first.font || it.ts != first.ts { break }
+                glyphs.push(Glyph { g: it.g, cp: it.cp, x: pen, adv: it.adv })
+                pen += it.adv
+                i += 1
+            }
+            let last = i == ln.to
+            if last && ln.dots && first.font == t.font {
+                let f: view Font = fs.loaded[t.font]
+                let g = f.glyph(0x2026)
+                glyphs.push(Glyph { g, cp: 0x2026, x: pen, adv: f.advance(g) * t.size / f.upem })
+            }
+            let paint = match shade { .Some(p) => p.clone(), .None => solid(t.color) }
+            if t.color.a > 0.0 || shade.is_some() {
+                b.push(.Text { font: first.font, size: t.size, y: base, glyphs, paint: paint.clone() })
+                let thick = (t.size / 16.0).max(1.0)
+                if t.underline { b.push(.Fill { path: rect_path(start, base + t.size * 0.12, pen - start, thick, Radii {}), paint: paint.clone(), evenodd: false }) }
+                if t.strike { b.push(.Fill { path: rect_path(start, base - t.size * 0.3, pen - start, thick, Radii {}), paint: move paint, evenodd: false }) }
+            }
+        }
+    }
+}

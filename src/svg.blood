@@ -1,0 +1,326 @@
+/// Draws inline SVG: the shapes, strokes, gradients and transforms icons and illustrations use.
+namespace easel
+
+/// Presentation attributes in effect at an element.
+priv struct Look {
+    fill: str = "black", stroke: str = "none", color: Color = Color {}
+    fill_a: f64 = 1.0, stroke_a: f64 = 1.0, evenodd: bool = false
+    width: f64 = 1.0, cap: Cap = .Butt, join: Join = .Miter, dash: Vec<f64> = []
+}
+
+priv fn floats(s: str) -> Vec<f64> {
+    let out: Vec<f64> = []
+    let b: [u8] = s
+    let i: u64 = 0
+    while i < b.len() {
+        let from = i
+        let dot = false
+        if b[i] == '-' || b[i] == '+' { i += 1 }
+        while i < b.len() {
+            let c = b[i]
+            if c >= '0' && c <= '9' { i += 1 }
+            else if c == '.' && !dot { dot = true; i += 1 }
+            else if (c == 'e' || c == 'E') && i > from && i + 1 < b.len() {
+                i += 1
+                dot = true
+                if b[i] == '-' || b[i] == '+' { i += 1 }
+            } else { break }
+        }
+        if i == from { i += 1; continue }
+        if num(s[from..i]) is .Some(v) { out.push(v) }
+    }
+    out
+}
+
+/// Reads one number at `i`, skipping separators. Arc flags are single digits and may run together.
+priv fn read_num(s: str, mut i: u64, flag: bool) -> Option<f64> {
+    let b: [u8] = s
+    while i < b.len() && (b[i] == ' ' || b[i] == ',' || b[i] == '\n' || b[i] == '\t' || b[i] == '\r') { i += 1 }
+    if i >= b.len() { return .None }
+    let from = i
+    if flag {
+        i += 1
+        return if b[from] == '0' { .Some(0.0) } else if b[from] == '1' { .Some(1.0) } else { i = from; .None }
+    }
+    let dot = false
+    let digits = false
+    if b[i] == '-' || b[i] == '+' { i += 1 }
+    while i < b.len() {
+        let c = b[i]
+        if c >= '0' && c <= '9' { digits = true; i += 1 }
+        else if c == '.' && !dot { dot = true; i += 1 }
+        else if (c == 'e' || c == 'E') && digits && i + 1 < b.len() && (b[i + 1] == '-' || b[i + 1] >= '0' && b[i + 1] <= '9') { dot = true; i += 2 }
+        else { break }
+    }
+    if !digits { i = from; return .None }
+    num(s[from..i])
+}
+
+/// Adds an SVG elliptical arc from the current point.
+priv fn arc_to(mut p: Path, rx0: f64, ry0: f64, rot: f64, large: bool, sweep: bool, x: f64, y: f64) {
+    let s = p.last()
+    let rx = rx0.abs()
+    let ry = ry0.abs()
+    if rx < 1e-9 || ry < 1e-9 || s.x == x && s.y == y { p.line_to(x, y); return }
+    let phi = rot * std.f64.PI / 180.0
+    let cp = phi.cos()
+    let sp = phi.sin()
+    let dx = (s.x - x) / 2.0
+    let dy = (s.y - y) / 2.0
+    let x1 = cp * dx + sp * dy
+    let y1 = cp * dy - sp * dx
+    let lam = x1 * x1 / (rx * rx) + y1 * y1 / (ry * ry)
+    if lam > 1.0 { rx *= lam.sqrt(); ry *= lam.sqrt() }
+    let den = rx * rx * y1 * y1 + ry * ry * x1 * x1
+    let co = ((rx * rx * ry * ry - den) / den).max(0.0).sqrt() * (if large == sweep { -1.0 } else { 1.0 })
+    let cx1 = co * rx * y1 / ry
+    let cy1 = 0.0 - co * ry * x1 / rx
+    let cx = cp * cx1 - sp * cy1 + (s.x + x) / 2.0
+    let cy = sp * cx1 + cp * cy1 + (s.y + y) / 2.0
+    let t0 = ((y1 - cy1) / ry).atan2((x1 - cx1) / rx)
+    let t1 = ((0.0 - y1 - cy1) / ry).atan2((0.0 - x1 - cx1) / rx)
+    let dt = t1 - t0
+    if sweep && dt < 0.0 { dt += std.f64.TAU }
+    if !sweep && dt > 0.0 { dt -= std.f64.TAU }
+    let n = (dt.abs() / (std.f64.PI / 2.0) - 1e-9).ceil().max(1.0)
+    let step = dt / n
+    let k = 4.0 / 3.0 * (step / 4.0).tan()
+    let m = Mat { a: cp * rx, b: sp * rx, c: 0.0 - sp * ry, d: cp * ry, e: cx, f: cy }
+    for i in 0..n.to_u64() {
+        let a = t0 + step * i.to_f64()
+        let b = a + step
+        let c1 = m.apply(a.cos() - k * a.sin(), a.sin() + k * a.cos())
+        let c2 = m.apply(b.cos() + k * b.sin(), b.sin() - k * b.cos())
+        let e = m.apply(b.cos(), b.sin())
+        p.cubic_to(c1.x, c1.y, c2.x, c2.y, e.x, e.y)
+    }
+}
+
+pub fn parse_path(s: str) -> Path {
+    let p = Path.new()
+    let b: [u8] = s
+    let i: u64 = 0
+    let cmd: u8 = 0
+    let start = Pt { x: 0.0, y: 0.0 }
+    let cur = start
+    // Last control point, for smooth curves.
+    let ctl = start
+    let prev: u8 = 0
+    while i < b.len() {
+        while i < b.len() && (b[i] == ' ' || b[i] == ',' || b[i] == '\n' || b[i] == '\t' || b[i] == '\r') { i += 1 }
+        if i >= b.len() { break }
+        let c = b[i]
+        if c >= 'A' && c <= 'Z' || c >= 'a' && c <= 'z' { cmd = c; i += 1 }
+        else if cmd == 'M' { cmd = 'L' }
+        else if cmd == 'm' { cmd = 'l' }
+        else if cmd == 0 || cmd == 'z' || cmd == 'Z' { break }
+        let rel = cmd >= 'a'
+        let up = if rel { cmd - 32 } else { cmd }
+        if up == 'Z' { p.close(); cur = start; prev = 'Z'; continue }
+        let want: u64 = if up == 'H' || up == 'V' { 1 } else if up == 'M' || up == 'L' || up == 'T' { 2 }
+            else if up == 'S' || up == 'Q' { 4 } else if up == 'C' { 6 } else if up == 'A' { 7 } else { 0 }
+        if want == 0 { break }
+        let v: Vec<f64> = []
+        for k in 0..want {
+            if read_num(s, mut i, up == 'A' && (k == 3 || k == 4)) is .Some(x) { v.push(x) }
+        }
+        if v.len() < want { break }
+        let ox = if rel { cur.x } else { 0.0 }
+        let oy = if rel { cur.y } else { 0.0 }
+        // Drawing after a close starts a new subpath at the same point.
+        if prev == 'Z' && up != 'M' { p.move_to(cur.x, cur.y) }
+        if up == 'M' { cur = Pt { x: ox + v[0], y: oy + v[1] }; start = cur; p.move_to(cur.x, cur.y) }
+        else if up == 'L' { cur = Pt { x: ox + v[0], y: oy + v[1] }; p.line_to(cur.x, cur.y) }
+        else if up == 'H' { cur.x = ox + v[0]; p.line_to(cur.x, cur.y) }
+        else if up == 'V' { cur.y = oy + v[0]; p.line_to(cur.x, cur.y) }
+        else if up == 'C' {
+            ctl = Pt { x: ox + v[2], y: oy + v[3] }
+            cur = Pt { x: ox + v[4], y: oy + v[5] }
+            p.cubic_to(ox + v[0], oy + v[1], ctl.x, ctl.y, cur.x, cur.y)
+        } else if up == 'S' {
+            let q = if prev == 'C' || prev == 'S' { Pt { x: 2.0 * cur.x - ctl.x, y: 2.0 * cur.y - ctl.y } } else { cur }
+            ctl = Pt { x: ox + v[0], y: oy + v[1] }
+            cur = Pt { x: ox + v[2], y: oy + v[3] }
+            p.cubic_to(q.x, q.y, ctl.x, ctl.y, cur.x, cur.y)
+        } else if up == 'Q' {
+            ctl = Pt { x: ox + v[0], y: oy + v[1] }
+            cur = Pt { x: ox + v[2], y: oy + v[3] }
+            p.quad_to(ctl.x, ctl.y, cur.x, cur.y)
+        } else if up == 'T' {
+            ctl = if prev == 'Q' || prev == 'T' { Pt { x: 2.0 * cur.x - ctl.x, y: 2.0 * cur.y - ctl.y } } else { cur }
+            cur = Pt { x: ox + v[0], y: oy + v[1] }
+            p.quad_to(ctl.x, ctl.y, cur.x, cur.y)
+        } else {
+            cur = Pt { x: ox + v[5], y: oy + v[6] }
+            arc_to(mut p, v[0], v[1], v[2], v[3] != 0.0, v[4] != 0.0, cur.x, cur.y)
+        }
+        prev = up
+    }
+    p
+}
+
+priv fn svg_transform(s: str) -> Mat {
+    let m = Mat {}
+    for part in s.split(")") {
+        let open = part.find("(") ?? part.len()
+        if open == part.len() { continue }
+        let name = part[..open].clone().replace(",", " ").trim().clone()
+        let v = floats(part[open + 1..].clone())
+        if v.is_empty() { continue }
+        let y1 = if v.len() > 1 { v[1] } else { 0.0 }
+        if name == "translate" { m = m.mul(Mat.shift(v[0], y1)) }
+        else if name == "scale" { m = m.mul(Mat.scaling(v[0], if v.len() > 1 { v[1] } else { v[0] })) }
+        else if name == "rotate" {
+            if v.len() >= 3 { m = m.mul(Mat.shift(v[1], v[2])).mul(Mat.rotation(v[0])).mul(Mat.shift(0.0 - v[1], 0.0 - v[2])) }
+            else { m = m.mul(Mat.rotation(v[0])) }
+        }
+        else if name == "skewX" { m = m.mul(Mat { c: (v[0] * std.f64.PI / 180.0).tan() }) }
+        else if name == "skewY" { m = m.mul(Mat { b: (v[0] * std.f64.PI / 180.0).tan() }) }
+        else if name == "matrix" && v.len() == 6 { m = m.mul(Mat { a: v[0], b: v[1], c: v[2], d: v[3], e: v[4], f: v[5] }) }
+    }
+    m
+}
+
+priv fn Look.set(mut k: Look, name: str, value: str) {
+    let v = value.trim().clone()
+    if name == "fill" { k.fill = v }
+    else if name == "stroke" { k.stroke = v }
+    else if name == "color" { k.color = parse_color(v) ?? k.color }
+    else if name == "fill-opacity" { k.fill_a = num(v) ?? 1.0 }
+    else if name == "stroke-opacity" { k.stroke_a = num(v) ?? 1.0 }
+    else if name == "fill-rule" { k.evenodd = v == "evenodd" }
+    else if name == "stroke-width" { k.width = parse_px(v, 16.0) ?? 1.0 }
+    else if name == "stroke-linecap" { k.cap = if v == "round" { .Round } else if v == "square" { .Square } else { .Butt } }
+    else if name == "stroke-linejoin" { k.join = if v == "round" { .Round } else if v == "bevel" { .Bevel } else { .Miter } }
+    else if name == "stroke-dasharray" { k.dash = floats(v) }
+}
+
+priv fn bounds(p: Path) -> Box4 {
+    if p.pts.is_empty() { return Box4 {} }
+    let x0 = p.pts[0].x
+    let y0 = p.pts[0].y
+    let x1 = x0
+    let y1 = y0
+    for q in p.pts { x0 = x0.min(q.x); x1 = x1.max(q.x); y0 = y0.min(q.y); y1 = y1.max(q.y) }
+    Box4 { x: x0, y: y0, w: x1 - x0, h: y1 - y0 }
+}
+
+priv fn frac(e: El, name: str, default: f64) -> f64 {
+    let v = e.attr(name) ?? ""
+    if v.ends_with("%") { (num(v[..v.len() - 1]) ?? 0.0) / 100.0 } else { num(v) ?? default }
+}
+
+priv fn svg_paint(els: Vec<El>, spec: str, alpha: f64, color: Color, p: Path) -> Option<Paint> {
+    if spec == "none" || spec.is_empty() { return .None }
+    if spec == "currentColor" || spec == "currentcolor" { return .Some(.Solid(Color { a: color.a * alpha, ..color })) }
+    if call_args(spec, "url") is .Some(u) {
+        let want = unquote(u).replace("#", "")
+        for e in els {
+            if !(e.attr("id") == .Some(want.clone())) { continue }
+            let stops: Vec<Stop> = []
+            // Stops may live on another gradient this one refers to.
+            let from = e.kids.clone()
+            if from.is_empty() {
+                let link = (e.attr("href") ?? e.attr("xlink:href") ?? "").replace("#", "")
+                for o in els { if !link.is_empty() && o.attr("id") == .Some(link.clone()) { from = o.kids.clone() } }
+            }
+            for k in from {
+                if els[k].tag != "stop" { continue }
+                let st = parse_inline(els[k].attr("style") ?? "")
+                let c = parse_color(get_prop(st, "stop-color") ?? els[k].attr("stop-color") ?? "black") ?? Color {}
+                let a = num(get_prop(st, "stop-opacity") ?? els[k].attr("stop-opacity") ?? "1") ?? 1.0
+                stops.push(Stop { at: frac(els[k], "offset", 0.0), color: Color { a: c.a * a * alpha, ..c } })
+            }
+            if stops.is_empty() { return .None }
+            let user = e.attr("gradientUnits") == .Some("userSpaceOnUse")
+            let bb = bounds(p)
+            let m = if user { Mat {} } else { Mat { a: bb.w.max(1e-6), d: bb.h.max(1e-6), e: bb.x, f: bb.y } }
+            m = m.mul(svg_transform(e.attr("gradientTransform") ?? ""))
+            if e.tag == "linearGradient" {
+                let x1 = frac(e, "x1", 0.0)
+                let y1 = frac(e, "y1", 0.0)
+                let dx = frac(e, "x2", 1.0) - x1
+                let dy = frac(e, "y2", 0.0) - y1
+                return .Some(.Linear { m: m.mul(Mat { a: dx, b: dy, c: 0.0 - dy, d: dx, e: x1, f: y1 }), stops })
+            }
+            let r = frac(e, "r", 0.5)
+            return .Some(.Radial { m: m.mul(Mat { a: r, d: r, e: frac(e, "cx", 0.5), f: frac(e, "cy", 0.5) }), stops })
+        }
+        return .None
+    }
+    match parse_color(spec) { .Some(c) => if c.a > 0.0 { .Some(.Solid(Color { a: c.a * alpha, ..c })) } else { .None }, .None => .None }
+}
+
+priv fn svg_shape(e: El) -> Option<Path> {
+    let p = Path.new()
+    let t = e.tag.clone()
+    if t == "path" { return .Some(parse_path(e.attr("d") ?? "")) }
+    if t == "rect" {
+        let rx = num(e.attr("rx") ?? e.attr("ry") ?? "0") ?? 0.0
+        p.rrect(frac(e, "x", 0.0), frac(e, "y", 0.0), frac(e, "width", 0.0), frac(e, "height", 0.0), Radii { tl: rx, tr: rx, br: rx, bl: rx })
+    } else if t == "circle" { let r = frac(e, "r", 0.0); p.ellipse(frac(e, "cx", 0.0), frac(e, "cy", 0.0), r, r) }
+    else if t == "ellipse" { p.ellipse(frac(e, "cx", 0.0), frac(e, "cy", 0.0), frac(e, "rx", 0.0), frac(e, "ry", 0.0)) }
+    else if t == "line" { p.move_to(frac(e, "x1", 0.0), frac(e, "y1", 0.0)); p.line_to(frac(e, "x2", 0.0), frac(e, "y2", 0.0)) }
+    else if t == "polyline" || t == "polygon" {
+        let v = floats(e.attr("points") ?? "")
+        for i in 0..v.len() / 2 { if i == 0 { p.move_to(v[0], v[1]) } else { p.line_to(v[i * 2], v[i * 2 + 1]) } }
+        if t == "polygon" { p.close() }
+    } else { return .None }
+    .Some(move p)
+}
+
+priv fn svg_el(mut ops: Vec<Op>, els: Vec<El>, i: u64, look: Look, depth: u64) {
+    let e: view El = els[i]
+    if e.tag.is_empty() || e.tag == "defs" || e.tag == "title" || e.tag == "desc" || e.tag == "clipPath" || e.tag == "mask" || e.tag.contains("Gradient") || depth > 60 { return }
+    let k = look.clone()
+    let opacity: f64 = 1.0
+    let m = Mat {}
+    let style = parse_inline(e.attr("style") ?? "")
+    for a in e.attrs {
+        if a.name == "opacity" { opacity = num(a.value) ?? 1.0 }
+        else if a.name == "transform" { m = svg_transform(a.value) }
+        else { k.set(a.name, a.value) }
+    }
+    if depth > 0 {
+        for p in style { if p.name == "opacity" { opacity = num(p.value) ?? 1.0 } else { k.set(p.name, p.value) } }
+    }
+    let grouped = depth > 0 && (opacity < 1.0 || m != (Mat {}))
+    if grouped { ops.push(.Push { m, clip: .None, opacity }) }
+    if svg_shape(e) is .Some(p) {
+        if e.tag != "line" && svg_paint(els, k.fill, k.fill_a, k.color, p) is .Some(paint) { ops.push(.Fill { path: p.clone(), paint, evenodd: k.evenodd }) }
+        if k.width > 0.0 && svg_paint(els, k.stroke, k.stroke_a, k.color, p) is .Some(paint) {
+            ops.push(.Stroke { path: p.clone(), style: StrokeStyle { width: k.width, cap: k.cap, join: k.join, dash: k.dash.clone() }, paint })
+        }
+    }
+    for c in e.kids { svg_el(mut ops, els, c, k, depth + 1) }
+    if grouped { ops.push(.Pop) }
+}
+
+/// Draws SVG source into box `r`, scaled to fit and centered.
+pub fn draw_svg(mut ops: Vec<Op>, src: str, r: Box4, s: Style) {
+    let els = parse_markup(src)
+    if els.len() < 2 || r.w <= 0.0 || r.h <= 0.0 { return }
+    let vb = floats(els[1].attr("viewBox") ?? els[1].attr("viewbox") ?? "")
+    let (nw, nh) = svg_size(src)
+    if vb.len() != 4 { vb = [0.0, 0.0, nw, nh] }
+    if vb[2] <= 0.0 || vb[3] <= 0.0 { return }
+    let k = (r.w / vb[2]).min(r.h / vb[3])
+    let kx = k
+    let ky = k
+    if els[1].attr("preserveAspectRatio") == .Some("none") { kx = r.w / vb[2]; ky = r.h / vb[3] }
+    let m = Mat { a: kx, d: ky, e: r.x + (r.w - vb[2] * kx) / 2.0 - vb[0] * kx, f: r.y + (r.h - vb[3] * ky) / 2.0 - vb[1] * ky }
+    let clip = rect_path(vb[0], vb[1], vb[2], vb[3], Radii {})
+    ops.push(.Push { m, clip: if s.clip { .Some(clip) } else { .None }, opacity: 1.0 })
+    svg_el(mut ops, els, 1, Look { color: s.color }, 0)
+    ops.push(.Pop)
+}
+
+test "paths: relative commands, packed arc flags, smooth curves" {
+    let p = parse_path("M10 10h5v5l-5-5zM0,0a1 1 0 01.5.5s1 1 2 2")
+    assert p.verbs[0] == V_MOVE && p.verbs[4] == V_CLOSE
+    let e = p.last()
+    assert (e.x - 2.5).abs() < 1e-9 && (e.y - 2.5).abs() < 1e-9
+    let arc = parse_path("M0 0A5 5 0 0 1 10 0")
+    let end = arc.last()
+    assert (end.x - 10.0).abs() < 1e-9 && end.y.abs() < 1e-9
+}

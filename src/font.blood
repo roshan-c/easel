@@ -1,0 +1,583 @@
+/// TrueType outlines, metrics, kerning, and the set of fonts a canvas can use.
+namespace easel
+
+pub struct Font {
+    data: Vec<u8>
+    path: str
+    base: u64
+    upem: f64
+    ascent: f64
+    descent: f64
+    gap: f64
+    glyphs: u64
+    hmetrics: u64
+    long_loca: bool
+    glyf: u64
+    loca: u64
+    hmtx: u64
+    cmap: u64
+    cmap12: bool
+    /// GPOS pair-adjustment subtables, or a legacy `kern` table.
+    pairs: Vec<u64>
+    kern: u64
+    /// GSUB single substitutions that give digits equal widths.
+    tnum: Vec<u64>
+}
+
+pub struct FontError { reason: str }
+
+priv fn r16(d: [u8], at: u64) -> u64 { if at + 2 <= d.len() { std.bytes.load_u16_be(d, at).to_u64() } else { 0 } }
+priv fn r32(d: [u8], at: u64) -> u64 { if at + 4 <= d.len() { std.bytes.load_u32_be(d, at).to_u64() } else { 0 } }
+priv fn ri16(d: [u8], at: u64) -> f64 { if at + 2 <= d.len() { std.bytes.load_i16_be(d, at).to_f64() } else { 0.0 } }
+
+/// Byte offset of table `tag` in the font whose header is at `base`.
+pub fn sfnt_table(d: [u8], base: u64, tag: str) -> Option<(u64, u64)> {
+    let t: [u8] = tag
+    for i in 0..r16(d, base + 4) {
+        let rec = base + 12 + i * 16
+        if rec + 16 > d.len() { return .None }
+        if d[rec] == t[0] && d[rec + 1] == t[1] && d[rec + 2] == t[2] && d[rec + 3] == t[3] {
+            return .Some((r32(d, rec + 8), r32(d, rec + 12)))
+        }
+    }
+    .None
+}
+
+priv fn need(d: [u8], base: u64, tag: str) -> u64 fails { FontError } {
+    match sfnt_table(d, base, tag) { .Some(t) => t.0, .None => fail FontError { reason: "no $tag table" } }
+}
+
+pub fn Font.parse(move data: Vec<u8>, base: u64, path: str) -> Font fails { FontError } {
+    let head = need(data, base, "head")?
+    let hhea = need(data, base, "hhea")?
+    let maxp = need(data, base, "maxp")?
+    let cm = need(data, base, "cmap")?
+    let glyf = need(data, base, "glyf")?
+    let loca = need(data, base, "loca")?
+    let hmtx = need(data, base, "hmtx")?
+    let cmap: u64 = 0
+    let cmap12 = false
+    for i in 0..r16(data, cm + 2) {
+        let rec = cm + 4 + i * 8
+        let platform = r16(data, rec)
+        let sub = cm + r32(data, rec + 4)
+        let fmt = r16(data, sub)
+        if platform == 0 || platform == 3 {
+            if fmt == 12 { cmap = sub; cmap12 = true }
+            else if fmt == 4 && !cmap12 { cmap = sub }
+        }
+    }
+    if cmap == 0 { fail FontError { reason: "no Unicode cmap" } }
+    let pairs = feature_tables(data, base, "GPOS", 0x6b65726e, 2, 9)
+    let tnum = feature_tables(data, base, "GSUB", 0x746e756d, 1, 7)
+    Font {
+        path: path.clone(), base, upem: r16(data, head + 18).to_f64().max(1.0),
+        ascent: ri16(data, hhea + 4), descent: ri16(data, hhea + 6), gap: ri16(data, hhea + 8),
+        glyphs: r16(data, maxp + 4), hmetrics: umax(r16(data, hhea + 34), 1), long_loca: r16(data, head + 50) == 1,
+        glyf, loca, hmtx, cmap, cmap12,
+        pairs, tnum, kern: match sfnt_table(data, base, "kern") { .Some(t) => t.0, .None => 0 },
+        data: move data,
+    }
+}
+
+/// Pair subtables reached by the default script's `kern` feature.
+/// Subtables of type `want` behind a layout feature; `ext` is the table's extension type.
+priv fn feature_tables(d: [u8], base: u64, table: str, feature: u64, want: u64, ext: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let g = match sfnt_table(d, base, table) { .Some(t) => t.0, .None => { return out } }
+    let feats = g + r16(d, g + 6)
+    let looks = g + r16(d, g + 8)
+    let seen: Vec<u64> = []
+    for i in 0..r16(d, feats) {
+        let rec = feats + 2 + i * 6
+        if r32(d, rec) != feature { continue }
+        let f = feats + r16(d, rec + 4)
+        for k in 0..r16(d, f + 2) {
+            let li = r16(d, f + 4 + k * 2)
+            if seen.contains(li) { continue }
+            seen.push(li)
+            let l = looks + r16(d, looks + 2 + li * 2)
+            let kind = r16(d, l)
+            for s in 0..r16(d, l + 4) {
+                let sub = l + r16(d, l + 6 + s * 2)
+                if kind == want { out.push(sub) }
+                else if kind == ext && r16(d, sub + 2) == want { out.push(sub + r32(d, sub + 4)) }
+            }
+        }
+    }
+    out
+}
+
+pub fn Font.glyph(f: Font, cp: u32) -> u32 {
+    let d: [u8] = f.data
+    let c = cp.to_u64()
+    if f.cmap12 {
+        let lo: u64 = 0
+        let hi = r32(d, f.cmap + 12)
+        while lo < hi {
+            let mid = (lo + hi) / 2
+            let g = f.cmap + 16 + mid * 12
+            if c < r32(d, g) { hi = mid }
+            else if c > r32(d, g + 4) { lo = mid + 1 }
+            else { return (r32(d, g + 8) + c - r32(d, g)).to_u32() }
+        }
+        return 0
+    }
+    if c > 0xffff { return 0 }
+    let n = r16(d, f.cmap + 6)
+    let ends = f.cmap + 14
+    let lo: u64 = 0
+    let hi = n / 2
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if r16(d, ends + mid * 2) < c { lo = mid + 1 } else { hi = mid }
+    }
+    if lo >= n / 2 { return 0 }
+    let start = r16(d, ends + n + 2 + lo * 2)
+    if c < start { return 0 }
+    let delta = r16(d, ends + n * 2 + 2 + lo * 2)
+    let ro = ends + n * 3 + 2 + lo * 2
+    let off = r16(d, ro)
+    if off == 0 { return ((c + delta) % 65536).to_u32() }
+    let g = r16(d, ro + off + (c - start) * 2)
+    if g == 0 { 0 } else { ((g + delta) % 65536).to_u32() }
+}
+
+/// The equal-width form of a digit, or `g` itself.
+pub fn Font.tabular(f: Font, g: u32) -> u32 {
+    let d: [u8] = f.data
+    for t in f.tnum {
+        let sub = t
+        if coverage(d, sub + r16(d, sub + 2), g.to_u64()) is .Some(i) {
+            let out = if r16(d, sub) == 1 { (g.to_u64() + r16(d, sub + 4)) % 65536 } else { r16(d, sub + 6 + i * 2) }
+            return out.to_u32()
+        }
+    }
+    g
+}
+
+/// Advance width in font units.
+pub fn Font.advance(f: Font, g: u32) -> f64 {
+    let i = umin(g.to_u64(), f.hmetrics - 1)
+    r16(f.data, f.hmtx + i * 4).to_f64()
+}
+
+priv fn coverage(d: [u8], at: u64, g: u64) -> Option<u64> {
+    let fmt = r16(d, at)
+    let lo: u64 = 0
+    let hi = r16(d, at + 2)
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if fmt == 1 {
+            let v = r16(d, at + 4 + mid * 2)
+            if v == g { return .Some(mid) }
+            if v < g { lo = mid + 1 } else { hi = mid }
+        } else {
+            let r = at + 4 + mid * 6
+            if g < r16(d, r) { hi = mid }
+            else if g > r16(d, r + 2) { lo = mid + 1 }
+            else { return .Some(r16(d, r + 4) + g - r16(d, r)) }
+        }
+    }
+    .None
+}
+
+priv fn glyph_class(d: [u8], at: u64, g: u64) -> u64 {
+    if r16(d, at) == 1 {
+        let start = r16(d, at + 2)
+        return if g >= start && g < start + r16(d, at + 4) { r16(d, at + 6 + (g - start) * 2) } else { 0 }
+    }
+    let lo: u64 = 0
+    let hi = r16(d, at + 2)
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        let r = at + 4 + mid * 6
+        if g < r16(d, r) { hi = mid }
+        else if g > r16(d, r + 2) { lo = mid + 1 }
+        else { return r16(d, r + 4) }
+    }
+    0
+}
+
+priv fn value_size(fmt: u64) -> u64 {
+    let n: u64 = 0
+    for i in 0..8 { let bit: u64 = i; if (fmt >> bit) & 1 == 1 { n += 2 } }
+    n
+}
+
+/// Kerning between two glyphs in font units.
+pub fn Font.kerning(f: Font, a: u32, b: u32) -> f64 {
+    let d: [u8] = f.data
+    let l = a.to_u64()
+    let r = b.to_u64()
+    for sub in f.pairs {
+        let .Some(ci) = coverage(d, sub + r16(d, sub + 2), l) else { continue }
+        let f1 = r16(d, sub + 4)
+        if f1 & 4 == 0 { continue }
+        // XAdvance follows the placements.
+        let skip = value_size(f1 & 3)
+        let s1 = value_size(f1)
+        let s2 = value_size(r16(d, sub + 6))
+        if r16(d, sub) == 1 {
+            let set = sub + r16(d, sub + 10 + ci * 2)
+            let size = 2 + s1 + s2
+            let lo: u64 = 0
+            let hi = r16(d, set)
+            while lo < hi {
+                let mid = (lo + hi) / 2
+                let rec = set + 2 + mid * size
+                let g = r16(d, rec)
+                if g == r { return ri16(d, rec + 2 + skip) }
+                if g < r { lo = mid + 1 } else { hi = mid }
+            }
+        } else {
+            let c1 = glyph_class(d, sub + r16(d, sub + 8), l)
+            let c2 = glyph_class(d, sub + r16(d, sub + 10), r)
+            let n2 = r16(d, sub + 14)
+            return ri16(d, sub + 16 + (c1 * n2 + c2) * (s1 + s2) + skip)
+        }
+    }
+    if f.pairs.is_empty() && f.kern > 0 && r16(d, f.kern) == 0 && r16(d, f.kern + 8) >> 8 == 0 {
+        let key = l * 65536 + r
+        let lo: u64 = 0
+        let hi = r16(d, f.kern + 10)
+        while lo < hi {
+            let mid = (lo + hi) / 2
+            let rec = f.kern + 18 + mid * 6
+            let k = r32(d, rec)
+            if k == key { return ri16(d, rec + 4) }
+            if k < key { lo = mid + 1 } else { hi = mid }
+        }
+    }
+    0.0
+}
+
+/// Start and end of a glyph's data within the file.
+pub fn Font.glyph_range(f: Font, g: u64) -> (u64, u64) {
+    if g >= f.glyphs { return (0, 0) }
+    let d: [u8] = f.data
+    let (a, b) = if f.long_loca { (r32(d, f.loca + g * 4), r32(d, f.loca + g * 4 + 4)) }
+        else { (r16(d, f.loca + g * 2) * 2, r16(d, f.loca + g * 2 + 2) * 2) }
+    if b <= a || f.glyf + b > d.len() { (0, 0) } else { (f.glyf + a, f.glyf + b) }
+}
+
+priv fn f2dot14(d: [u8], at: u64) -> f64 { ri16(d, at) / 16384.0 }
+
+/// The glyphs a composite glyph is built from, with their transforms.
+pub fn Font.parts(f: Font, g: u64) -> Vec<(u64, Mat)> {
+    let out: Vec<(u64, Mat)> = []
+    let (from, to) = f.glyph_range(g)
+    let d: [u8] = f.data
+    if to < from + 10 || ri16(d, from) >= 0.0 { return out }
+    let at = from + 10
+    while at + 4 <= to {
+        let flags = r16(d, at)
+        let gi = r16(d, at + 2)
+        at += 4
+        let m = Mat {}
+        if flags & 1 == 1 {
+            if flags & 2 == 2 { m.e = ri16(d, at); m.f = ri16(d, at + 2) }
+            at += 4
+        } else {
+            if flags & 2 == 2 { m.e = d[at].to_i8().to_f64(); m.f = d[at + 1].to_i8().to_f64() }
+            at += 2
+        }
+        if flags & 8 == 8 { m.a = f2dot14(d, at); m.d = m.a; at += 2 }
+        else if flags & 64 == 64 { m.a = f2dot14(d, at); m.d = f2dot14(d, at + 2); at += 4 }
+        else if flags & 128 == 128 {
+            m.a = f2dot14(d, at)
+            m.b = f2dot14(d, at + 2)
+            m.c = f2dot14(d, at + 4)
+            m.d = f2dot14(d, at + 6)
+            at += 8
+        }
+        out.push((gi, m))
+        if flags & 32 == 0 { break }
+    }
+    out
+}
+
+/// Appends a glyph's outline, transformed by `m` from font units.
+pub fn Font.outline(f: Font, g: u32, m: Mat, mut out: Path) { outline_at(f, g.to_u64(), m, mut out, 0) }
+
+priv fn outline_at(f: Font, g: u64, m: Mat, mut out: Path, depth: u64) {
+    let (from, to) = f.glyph_range(g)
+    if to < from + 10 || depth > 6 { return }
+    let d: [u8] = f.data
+    if ri16(d, from) < 0.0 {
+        for part in f.parts(g) { outline_at(f, part.0, m.mul(part.1), mut out, depth + 1) }
+        return
+    }
+    let contours = r16(d, from)
+    if contours == 0 { return }
+    let ends = from + 10
+    let n = r16(d, ends + contours * 2 - 2) + 1
+    let at = ends + contours * 2
+    at += 2 + r16(d, at)
+    let flags: Vec<u8> = []
+    while flags.len() < n && at < to {
+        let fl = d[at]
+        at += 1
+        flags.push(fl)
+        if fl & 8 == 8 && at < to {
+            for _ in 0..d[at].to_u64() { flags.push(fl) }
+            at += 1
+        }
+    }
+    if flags.len() < n { return }
+    let xs: Vec<f64> = []
+    let ys: Vec<f64> = []
+    let v: f64 = 0.0
+    for i in 0..n {
+        let fl = flags[i]
+        if fl & 2 == 2 {
+            if at >= to { return }
+            let dv = d[at].to_f64()
+            at += 1
+            if fl & 16 == 16 { v += dv } else { v -= dv }
+        } else if fl & 16 == 0 { v += ri16(d, at); at += 2 }
+        xs.push(v)
+    }
+    v = 0.0
+    for i in 0..n {
+        let fl = flags[i]
+        if fl & 4 == 4 {
+            if at >= to { return }
+            let dv = d[at].to_f64()
+            at += 1
+            if fl & 32 == 32 { v += dv } else { v -= dv }
+        } else if fl & 32 == 0 { v += ri16(d, at); at += 2 }
+        ys.push(v)
+    }
+    let first: u64 = 0
+    for c in 0..contours {
+        let last = r16(d, ends + c * 2)
+        if last >= n || last < first { return }
+        let count = last - first + 1
+        // Start on an on-curve point, or halfway between two control points.
+        let s0: u64 = 0
+        while s0 < count && flags[first + s0] & 1 == 0 { s0 += 1 }
+        let start = if s0 < count { m.apply(xs[first + s0], ys[first + s0]) }
+            else { m.apply((xs[first] + xs[last]) / 2.0, (ys[first] + ys[last]) / 2.0) }
+        if s0 == count { s0 = count - 1 }
+        out.move_to(start.x, start.y)
+        let ctl: Option<Pt> = .None
+        for k in 1..=count {
+            let i = first + (s0 + k) % count
+            let p = m.apply(xs[i], ys[i])
+            if flags[i] & 1 == 1 {
+                if ctl is .Some(q) { out.quad_to(q.x, q.y, p.x, p.y) } else { out.line_to(p.x, p.y) }
+                ctl = .None
+            } else {
+                if ctl is .Some(q) { out.quad_to(q.x, q.y, (q.x + p.x) / 2.0, (q.y + p.y) / 2.0) }
+                ctl = .Some(p)
+            }
+        }
+        if ctl is .Some(q) { out.quad_to(q.x, q.y, start.x, start.y) }
+        out.close()
+        first = last + 1
+    }
+}
+
+pub struct Face { family: str, weight: u64, italic: bool, path: str, base: u64 }
+
+/// Fonts found on disk and the ones loaded so far. Font 0 is Inter Regular.
+pub struct Fonts {
+    faces: Vec<Face>
+    loaded: Vec<Font>
+    dirs: Vec<str>
+    scanned: bool
+    picks: Map<str, u64>
+}
+
+const BUNDLED: [(str, u64, bool); 6] = [
+    ("Inter-Regular.ttf", 400, false), ("Inter-Medium.ttf", 500, false), ("Inter-SemiBold.ttf", 600, false),
+    ("Inter-Bold.ttf", 700, false), ("Inter-Italic.ttf", 400, true), ("Inter-BoldItalic.ttf", 700, true),
+]
+
+priv fn load_font(path: str, base: u64) -> Font needs { std.sys.Fs } fails { std.sys.IoError, FontError } {
+    Font.parse(std.sys.Fs.read(path)?, base, path)?
+}
+
+/// `dir` holds the bundled Inter files; `extra` directories are searched when another family is asked for.
+pub fn Fonts.open(dir: str, extra: Vec<str>) -> Fonts needs { std.sys.Fs } fails { std.sys.IoError, FontError } {
+    let faces: Vec<Face> = []
+    for i in 0..BUNDLED.len() {
+        faces.push(Face { family: "Inter", weight: BUNDLED[i].1, italic: BUNDLED[i].2, path: std.path.join(dir, BUNDLED[i].0), base: 0 })
+    }
+    let first = load_font(faces[0].path, 0)?
+    let picks: Map<str, u64> = Map.new()
+    Fonts { faces, loaded: [move first], dirs: extra.clone(), scanned: false, picks }
+}
+
+priv fn utf16be(d: [u8]) -> str {
+    let out = ""
+    for i in 0..d.len() / 2 { put_char(mut out, r16(d, i * 2).to_u32()) }
+    out
+}
+
+/// Reads only the headers of one file, so scanning stays fast.
+priv fn probe_file(path: str, mut faces: Vec<Face>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let head = std.sys.Fs.read_exact_at(fd, 0, 12)?
+    let bases: Vec<u64> = [0]
+    if r32(head, 0) == 0x74746366 {
+        let n = umin(r32(head, 8), 64)
+        let tab = std.sys.Fs.read_exact_at(fd, 12, n * 4)?
+        bases.clear()
+        for i in 0..n { bases.push(r32(tab, i * 4)) }
+    }
+    for base in bases {
+        let h = std.sys.Fs.read_exact_at(fd, base, 12)?
+        let n = r16(h, 4)
+        if n == 0 || n > 64 { continue }
+        let recs = std.sys.Fs.read_exact_at(fd, base + 12, n * 16)?
+        let name: (u64, u64) = (0, 0)
+        let os2: u64 = 0
+        let glyf = false
+        for i in 0..n {
+            let tag = r32(recs, i * 16)
+            if tag == 0x6e616d65 { name = (r32(recs, i * 16 + 8), r32(recs, i * 16 + 12)) }
+            if tag == 0x4f532f32 { os2 = r32(recs, i * 16 + 8) }
+            if tag == 0x676c7966 { glyf = true }
+        }
+        if !glyf || name.0 == 0 || name.1 > 1_000_000 { continue }
+        let weight: u64 = 400
+        let italic = false
+        if os2 > 0 {
+            let o = std.sys.Fs.read_exact_at(fd, os2, 64)?
+            weight = r16(o, 4)
+            italic = r16(o, 62) & 1 == 1
+        }
+        let nt = std.sys.Fs.read_exact_at(fd, name.0, name.1)?
+        let family = ""
+        let typo = ""
+        let store = r16(nt, 4)
+        for i in 0..r16(nt, 2) {
+            let rec = 6 + i * 12
+            let id = r16(nt, rec + 6)
+            if id != 1 && id != 16 { continue }
+            let from = store + r16(nt, rec + 10)
+            let to = from + r16(nt, rec + 8)
+            if to > nt.len() { continue }
+            let plat = r16(nt, rec)
+            let lang = r16(nt, rec + 4)
+            let text = if plat == 3 && lang == 0x409 || plat == 0 { utf16be(nt.view_of()[from..to]) }
+                else if plat == 1 && lang == 0 { std.text.from_utf8_lossy(nt.view_of()[from..to]) } else { "" }
+            if text.is_empty() { continue }
+            if id == 16 { typo = move text } else if family.is_empty() || plat == 3 { family = move text }
+        }
+        if !typo.is_empty() { family = move typo }
+        if !family.is_empty() && !family.starts_with(".") {
+            faces.push(Face { family: move family, weight, italic, path: path.clone(), base })
+        }
+    }
+}
+
+pub fn Fonts.scan(mut fs: Fonts) needs { std.sys.Fs } {
+    if fs.scanned { return }
+    fs.scanned = true
+    for dir in fs.dirs {
+        let entries = std.sys.Fs.list(dir) ?? []
+        for e in entries {
+            let low = std.text.lower(e.name)
+            if low.ends_with(".ttf") || low.ends_with(".ttc") {
+                let _ = try probe_file(std.path.join(dir, e.name), mut fs.faces)
+            }
+        }
+    }
+}
+
+priv fn load_face(mut fs: Fonts, i: u64) -> Option<u64> needs { std.sys.Fs } {
+    for k in 0..fs.loaded.len() {
+        if fs.loaded[k].path == fs.faces[i].path && fs.loaded[k].base == fs.faces[i].base { return .Some(k) }
+    }
+    let got: Option<Font> = try load_font(fs.faces[i].path, fs.faces[i].base)
+    match move got {
+        .Some(f) => { fs.loaded.push(f); .Some(fs.loaded.len() - 1) }
+        .None => .None
+    }
+}
+
+/// The face of `family` closest to the weight and slant, if the family exists.
+priv fn best_face(fs: Fonts, family: str, weight: u64, italic: bool) -> Option<u64> {
+    let want = std.text.lower(family)
+    let best: Option<u64> = .None
+    let score: u64 = 1_000_000
+    for i in 0..fs.faces.len() {
+        if std.text.lower(fs.faces[i].family) != want { continue }
+        let w = fs.faces[i].weight
+        let s = (if w > weight { w - weight } else { weight - w }) * 2
+        // Break ties toward heavier when bold, lighter otherwise.
+        if (weight >= 500) != (w >= weight) { s += 1 }
+        if fs.faces[i].italic != italic { s += 5000 }
+        if s < score { score = s; best = .Some(i) }
+    }
+    best
+}
+
+/// Picks a loaded font for a CSS `font-family` list. Unknown families fall back to Inter.
+pub fn Fonts.pick(mut fs: Fonts, families: str, weight: u64, italic: bool) -> u64 needs { std.sys.Fs } {
+    let key = "$families|$weight|$italic"
+    if fs.picks.lookup(key) is .Some(i) { return i }
+    let got: Option<u64> = .None
+    for raw in families.split(",") {
+        let name = unquote(raw)
+        let low = std.text.lower(name)
+        let real = if low == "monospace" || low == "ui-monospace" || low.contains("sf mono") { "Menlo" }
+            else if low == "serif" || low == "ui-serif" { "Georgia" }
+            else if low == "sans-serif" || low == "system-ui" || low == "ui-sans-serif" || low == "-apple-system"
+                || low == "blinkmacsystemfont" || low.starts_with("sf pro") || low == "inter" { "Inter" }
+            else { move name }
+        if real != "Inter" { fs.scan() }
+        // linux has neither of the mac's defaults
+        if real == "Menlo" && best_face(fs, real, weight, italic).is_none() { real = "DejaVu Sans Mono" }
+        if real == "Georgia" && best_face(fs, real, weight, italic).is_none() { real = "Liberation Serif" }
+        if best_face(fs, real, weight, italic) is .Some(i) {
+            got = load_face(mut fs, i)
+            if got.is_some() { break }
+        }
+    }
+    let id = match got {
+        .Some(i) => i
+        .None => match best_face(fs, "Inter", weight, italic) { .Some(i) => load_face(mut fs, i) ?? 0, .None => 0 }
+    }
+    fs.picks.insert(key, id)
+    id
+}
+
+pub fn Fonts.has(mut fs: Fonts, family: str) -> bool needs { std.sys.Fs } {
+    fs.scan()
+    best_face(fs, family, 400, false).is_some()
+}
+
+const FALLBACKS: [str; 4] = ["Arial Unicode MS", "Apple Symbols", "DejaVu Sans", "Noto Sans"]
+
+/// A font that has `cp`, starting from `font`. Returns the font and glyph; glyph 0 when nothing has it.
+pub fn Fonts.find_glyph(mut fs: Fonts, font: u64, cp: u32) -> (u64, u32) needs { std.sys.Fs } {
+    let g = fs.loaded[font].glyph(cp)
+    if g != 0 { return (font, g) }
+    let inter = fs.loaded[0].glyph(cp)
+    if inter != 0 { return (0, inter) }
+    for i in 0..FALLBACKS.len() {
+        let k = fs.pick(FALLBACKS[i], 400, false)
+        let h = fs.loaded[k].glyph(cp)
+        if h != 0 { return (k, h) }
+    }
+    (font, 0)
+}
+
+test "bundled Inter: metrics, kerning, composites" {
+    provide { std.sys.Host } {
+        let fs = Fonts.open("fonts", [])?
+        let f = fs.loaded[0].clone()
+        assert f.glyph('A') != 0 && f.advance(f.glyph('W')) > f.advance(f.glyph('i'))
+        assert f.kerning(f.glyph('A'), f.glyph('V')) < 0.0
+        let p = Path.new()
+        f.outline(f.glyph(0xe9), Mat {}, mut p)
+        assert p.verbs.len() > 20
+        assert fs.pick("Nope, sans-serif", 700, false) != 0
+        assert fs.pick("Inter", 400, false) == 0
+    }
+}

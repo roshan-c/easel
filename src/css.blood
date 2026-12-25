@@ -1,0 +1,511 @@
+/// CSS values: colors, lengths, gradients, shadows and transforms.
+namespace easel
+
+/// Appends a code point, or U+FFFD when it is not one.
+pub fn put_char(mut s: str, c: u32) { std.text.push_char(mut s, std.text.Char.check(c) ?? std.text.Char(0xfffd)) }
+
+pub fn umin(a: u64, b: u64) -> u64 { if a < b { a } else { b } }
+pub fn umax(a: u64, b: u64) -> u64 { if a > b { a } else { b } }
+
+@derive(Eq, Show, std.Json)
+pub struct Prop { name: str, value: str }
+
+/// Channels in 0..1, not premultiplied.
+@derive(Copy, Eq, Show)
+pub struct Color { r: f64 = 0.0, g: f64 = 0.0, b: f64 = 0.0, a: f64 = 1.0 }
+
+const NAMED: [(str, u32); 64] = [
+    ("black", 0x000000), ("white", 0xffffff), ("red", 0xff0000), ("green", 0x008000), ("blue", 0x0000ff),
+    ("yellow", 0xffff00), ("orange", 0xffa500), ("purple", 0x800080), ("pink", 0xffc0cb), ("gray", 0x808080),
+    ("grey", 0x808080), ("silver", 0xc0c0c0), ("maroon", 0x800000), ("navy", 0x000080), ("teal", 0x008080),
+    ("olive", 0x808000), ("lime", 0x00ff00), ("aqua", 0x00ffff), ("cyan", 0x00ffff), ("fuchsia", 0xff00ff),
+    ("magenta", 0xff00ff), ("brown", 0xa52a2a), ("gold", 0xffd700), ("indigo", 0x4b0082), ("violet", 0xee82ee),
+    ("coral", 0xff7f50), ("salmon", 0xfa8072), ("tomato", 0xff6347), ("crimson", 0xdc143c), ("khaki", 0xf0e68c),
+    ("beige", 0xf5f5dc), ("ivory", 0xfffff0), ("lavender", 0xe6e6fa), ("plum", 0xdda0dd), ("orchid", 0xda70d6),
+    ("tan", 0xd2b48c), ("chocolate", 0xd2691e), ("sienna", 0xa0522d), ("wheat", 0xf5deb3), ("linen", 0xfaf0e6),
+    ("snow", 0xfffafa), ("whitesmoke", 0xf5f5f5), ("gainsboro", 0xdcdcdc), ("lightgray", 0xd3d3d3),
+    ("lightgrey", 0xd3d3d3), ("darkgray", 0xa9a9a9), ("darkgrey", 0xa9a9a9), ("dimgray", 0x696969),
+    ("slategray", 0x708090), ("slateblue", 0x6a5acd), ("royalblue", 0x4169e1), ("steelblue", 0x4682b4),
+    ("skyblue", 0x87ceeb), ("lightblue", 0xadd8e6), ("dodgerblue", 0x1e90ff), ("turquoise", 0x40e0d0),
+    ("darkblue", 0x00008b), ("darkgreen", 0x006400), ("forestgreen", 0x228b22), ("seagreen", 0x2e8b57),
+    ("lightgreen", 0x90ee90), ("darkred", 0x8b0000), ("firebrick", 0xb22222), ("rebeccapurple", 0x663399),
+]
+
+pub fn rgb_hex(v: u32) -> Color {
+    Color {
+        r: ((v >> 16) & 255).to_f64() / 255.0,
+        g: ((v >> 8) & 255).to_f64() / 255.0,
+        b: (v & 255).to_f64() / 255.0,
+    }
+}
+
+/// Splits on `sep` outside parentheses and quotes, trimming parts and dropping empty ones.
+pub fn split_top(s: str, sep: u8) -> Vec<str> {
+    let out: Vec<str> = []
+    let depth: i64 = 0
+    let quote: u8 = 0
+    let from: u64 = 0
+    let b: [u8] = s
+    for i in 0..b.len() {
+        let c = b[i]
+        if quote != 0 {
+            if c == quote { quote = 0 }
+        } else if c == '"' || c == '\'' {
+            quote = c
+        } else if c == '(' {
+            depth += 1
+        } else if c == ')' {
+            depth -= 1
+        } else if depth <= 0 && (c == sep || (sep == ' ' && (c == '\n' || c == '\t'))) {
+            let part = s[from..i].trim().clone()
+            if !part.is_empty() { out.push(part) }
+            from = i + 1
+        }
+    }
+    let part = s[from..].trim().clone()
+    if !part.is_empty() { out.push(part) }
+    out
+}
+
+/// `name(args)` gives the args.
+pub fn call_args(s: str, name: str) -> Option<str> {
+    let t = s.trim()
+    if t.len() > name.len() + 1 && t.starts_with(name) && t.byte(name.len()) == '(' && t.ends_with(")") {
+        .Some(t[name.len() + 1..t.len() - 1].trim().clone())
+    } else { .None }
+}
+
+pub fn num(s: str) -> Option<f64> {
+    match try std.num.parse_f64(s.trim()) { .Ok(v) => if v.is_finite() { .Some(v) } else { .None }, .Err(_) => .None }
+}
+
+/// A number, or a percentage of `whole`.
+priv fn num_pct(s: str, whole: f64) -> Option<f64> {
+    if s == "none" { return .Some(0.0) }
+    if s.ends_with("%") {
+        let v = num(s[..s.len() - 1])?
+        .Some(v / 100.0 * whole)
+    } else { num(s) }
+}
+
+priv fn hue(s: str) -> Option<f64> { if s.ends_with("deg") { num(s[..s.len() - 3]) } else { num(s) } }
+
+priv fn unit(v: f64) -> f64 { v.max(0.0).min(1.0) }
+
+priv fn hsl(h: f64, s: f64, l: f64, a: f64) -> Color {
+    let k = h.rem_euclid(360.0) / 60.0
+    let c = (1.0 - (2.0 * l - 1.0).abs()) * s
+    let x = c * (1.0 - (k.rem_euclid(2.0) - 1.0).abs())
+    let m = l - c / 2.0
+    let o: f64 = 0.0
+    let (r, g, b) = if k < 1.0 { (c, x, o) } else if k < 2.0 { (x, c, o) } else if k < 3.0 { (o, c, x) }
+        else if k < 4.0 { (o, x, c) } else if k < 5.0 { (x, o, c) } else { (c, o, x) }
+    Color { r: unit(r + m), g: unit(g + m), b: unit(b + m), a }
+}
+
+priv fn gamma(v: f64) -> f64 {
+    unit(if v <= 0.0031308 { 12.92 * v } else { 1.055 * v.pow(1.0 / 2.4) - 0.055 })
+}
+
+priv fn oklab(l: f64, a: f64, b: f64, alpha: f64) -> Color {
+    let l1 = l + 0.3963377774 * a + 0.2158037573 * b
+    let m1 = l - 0.1055613458 * a - 0.0638541728 * b
+    let s1 = l - 0.0894841775 * a - 1.2914855480 * b
+    let l3 = l1 * l1 * l1
+    let m3 = m1 * m1 * m1
+    let s3 = s1 * s1 * s1
+    Color {
+        r: gamma(4.0767416621 * l3 - 3.3077115913 * m3 + 0.2309699292 * s3),
+        g: gamma(0.0 - 1.2684380046 * l3 + 2.6097574011 * m3 - 0.3413193965 * s3),
+        b: gamma(0.0 - 0.0041960863 * l3 - 0.7034186147 * m3 + 1.7076147010 * s3),
+        a: alpha,
+    }
+}
+
+pub fn parse_color(raw: str) -> Option<Color> {
+    let s = std.text.lower(raw.trim())
+    if s == "transparent" || s == "none" { return .Some(Color { a: 0.0 }) }
+    if s.starts_with("#") {
+        let b: [u8] = s
+        let n: Vec<u32> = []
+        for c in b[1..] {
+            if c >= '0' && c <= '9' { n.push((c - '0').to_u32()) }
+            else if c >= 'a' && c <= 'f' { n.push((c - 'a').to_u32() + 10) }
+            else { return .None }
+        }
+        let v: Vec<f64> = []
+        if n.len() == 3 || n.len() == 4 {
+            for d in n { v.push((d * 17).to_f64() / 255.0) }
+        } else if n.len() == 6 || n.len() == 8 {
+            for i in 0..n.len() / 2 { v.push((n[i * 2] * 16 + n[i * 2 + 1]).to_f64() / 255.0) }
+        } else { return .None }
+        return .Some(Color { r: v[0], g: v[1], b: v[2], a: if v.len() > 3 { v[3] } else { 1.0 } })
+    }
+    for name in ["rgba", "rgb", "hsla", "hsl", "oklch", "oklab"] {
+        if call_args(s, name) is .Some(args) {
+            let p = split_top(args.replace(",", " ").replace("/", " "), ' ')
+            if p.len() < 3 { return .None }
+            let a = if p.len() > 3 { unit(num_pct(p[3], 1.0)?) } else { 1.0 }
+            if name.starts_with("rgb") {
+                return .Some(Color {
+                    r: unit(num_pct(p[0], 255.0)? / 255.0),
+                    g: unit(num_pct(p[1], 255.0)? / 255.0),
+                    b: unit(num_pct(p[2], 255.0)? / 255.0),
+                    a,
+                })
+            }
+            if name.starts_with("hsl") {
+                return .Some(hsl(hue(p[0])?, unit(num_pct(p[1], 1.0)?), unit(num_pct(p[2], 1.0)?), a))
+            }
+            let l = num_pct(p[0], 1.0)?
+            let c = num_pct(p[1], 0.4)?
+            if name == "oklab" { return .Some(oklab(l, c, num_pct(p[2], 0.4)?, a)) }
+            let h = hue(p[2])? * std.f64.PI / 180.0
+            return .Some(oklab(l, c * h.cos(), c * h.sin(), a))
+        }
+    }
+    for i in 0..NAMED.len() {
+        if NAMED[i].0 == s { return .Some(rgb_hex(NAMED[i].1)) }
+    }
+    .None
+}
+
+/// A length: `px + pct * container`.
+@derive(Copy, Eq, Show)
+pub enum Len {
+    Auto
+    Fit
+    Of { px: f64, pct: f64 }
+}
+
+pub fn Len.is_auto(l: Len) -> bool { !(l is .Of { .. }) }
+
+/// Resolves against `whole`. A percentage of an unknown (infinite) size gives `.None`.
+pub fn Len.get(l: Len, whole: f64) -> Option<f64> {
+    match l {
+        .Of { px, pct } => if pct == 0.0 { .Some(px) } else if whole.is_finite() { .Some(px + pct * whole) } else { .None }
+        _ => .None
+    }
+}
+
+/// Resolves against `whole`, with 0 when unknown.
+pub fn Len.or_zero(l: Len, whole: f64) -> f64 { l.get(whole) ?? 0.0 }
+
+pub fn parse_len(raw: str, em: f64) -> Option<Len> {
+    let s = raw.trim()
+    if s == "auto" || s == "none" || s == "normal" { return .Some(.Auto) }
+    if s == "fit-content" || s == "max-content" || s == "min-content" { return .Some(.Fit) }
+    if call_args(s, "calc") is .Some(args) {
+        let px: f64 = 0.0
+        let pct: f64 = 0.0
+        let sign: f64 = 1.0
+        for t in split_top(args, ' ') {
+            if t == "+" { sign = 1.0; continue }
+            if t == "-" { sign = -1.0; continue }
+            match parse_len(t, em)? {
+                .Of { px: a, pct: b } => { px += sign * a; pct += sign * b }
+                _ => { return .None }
+            }
+        }
+        return .Some(.Of { px, pct })
+    }
+    if s.ends_with("%") { return .Some(.Of { px: 0.0, pct: num(s[..s.len() - 1])? / 100.0 }) }
+    if s.ends_with("px") { return .Some(.Of { px: num(s[..s.len() - 2])?, pct: 0.0 }) }
+    if s.ends_with("rem") { return .Some(.Of { px: num(s[..s.len() - 3])? * 16.0, pct: 0.0 }) }
+    if s.ends_with("em") { return .Some(.Of { px: num(s[..s.len() - 2])? * em, pct: 0.0 }) }
+    if s.ends_with("pt") { return .Some(.Of { px: num(s[..s.len() - 2])? * 4.0 / 3.0, pct: 0.0 }) }
+    .Some(.Of { px: num(s)?, pct: 0.0 })
+}
+
+pub fn parse_px(raw: str, em: f64) -> Option<f64> {
+    match parse_len(raw, em)? { .Of { px, pct } => if pct == 0.0 { .Some(px) } else { .None }, _ => .None }
+}
+
+@derive(Copy, Eq, Show)
+pub struct Stop { at: f64, color: Color }
+
+pub enum Paint {
+    Solid { color: Color }
+    /// `m` maps gradient space to user space. The gradient runs along x from 0 to 1.
+    Linear { m: Mat, stops: Vec<Stop> }
+    /// The gradient runs over the unit circle.
+    Radial { m: Mat, stops: Vec<Stop> }
+}
+
+/// A `background-image` layer before its box is known.
+pub enum Bg {
+    Linear { angle: f64, stops: Vec<(Option<f64>, f64, Color)> }
+    Radial { circle: bool, cx: f64, cy: f64, far: bool, stops: Vec<(Option<f64>, f64, Color)> }
+    Image { src: str }
+}
+
+priv fn parse_stops(parts: [str], em: f64) -> Option<Vec<(Option<f64>, f64, Color)>> {
+    let out: Vec<(Option<f64>, f64, Color)> = []
+    for part in parts {
+        let t = split_top(part, ' ')
+        let color = parse_color(t[0])?
+        if t.len() == 1 { out.push((.None, 0.0, color)) }
+        for i in 1..t.len() {
+            match parse_len(t[i], em)? {
+                .Of { px, pct } => out.push((.Some(pct), px, color))
+                _ => { return .None }
+            }
+        }
+    }
+    if out.is_empty() { .None } else { .Some(move out) }
+}
+
+/// Fixes stop positions along a gradient line `len` long, filling the gaps evenly.
+pub fn place_stops(raw: [(Option<f64>, f64, Color)], len: f64) -> Vec<Stop> {
+    let n = raw.len()
+    let out: Vec<Stop> = []
+    for i in 0..n {
+        let at = if raw[i].0 is .Some(p) { p + raw[i].1 / len.max(1e-6) }
+            else if i == 0 { 0.0 } else if i + 1 == n { 1.0 } else { -1e9 }
+        out.push(Stop { at, color: raw[i].2 })
+    }
+    let i: u64 = 1
+    while i < n {
+        if out[i].at < -1e8 {
+            let j = i
+            while out[j].at < -1e8 { j += 1 }
+            let a = out[i - 1].at
+            let b = out[j].at
+            let gap = (j - i + 1).to_f64()
+            for k in i..j { out[k].at = a + (b - a) * (k - i + 1).to_f64() / gap }
+            i = j
+        } else {
+            if out[i].at < out[i - 1].at { out[i].at = out[i - 1].at }
+            i += 1
+        }
+    }
+    out
+}
+
+priv fn position_part(s: str) -> Option<f64> {
+    if s == "left" || s == "top" { return .Some(0.0) }
+    if s == "center" { return .Some(0.5) }
+    if s == "right" || s == "bottom" { return .Some(1.0) }
+    if s.ends_with("%") { .Some(num(s[..s.len() - 1])? / 100.0) } else { .None }
+}
+
+pub fn unquote(s: str) -> str { s.trim().replace("\"", "").replace("'", "") }
+
+pub fn parse_bg(raw: str, em: f64) -> Option<Bg> {
+    let s = raw.trim()
+    if call_args(s, "url") is .Some(u) { return .Some(.Image(unquote(u))) }
+    if call_args(s, "linear-gradient") is .Some(args) {
+        let p = split_top(args, ',')
+        if p.is_empty() { return .None }
+        let angle: f64 = 180.0
+        let from: u64 = 0
+        let h = p[0].clone()
+        if h.starts_with("to ") {
+            from = 1
+            let t = h.contains("top")
+            let b = h.contains("bottom")
+            let l = h.contains("left")
+            let r = h.contains("right")
+            angle = if t && r { 45.0 } else if b && r { 135.0 } else if b && l { 225.0 } else if t && l { 315.0 }
+                else if t { 0.0 } else if r { 90.0 } else if l { 270.0 } else { 180.0 }
+        } else if h.ends_with("deg") {
+            from = 1
+            angle = num(h[..h.len() - 3])?
+        } else if h.ends_with("turn") {
+            from = 1
+            angle = num(h[..h.len() - 4])? * 360.0
+        }
+        return .Some(.Linear { angle, stops: parse_stops(p.view_of()[from..], em)? })
+    }
+    if call_args(s, "radial-gradient") is .Some(args) {
+        let p = split_top(args, ',')
+        if p.is_empty() { return .None }
+        let h = p[0].clone()
+        let shaped = h.starts_with("circle") || h.starts_with("ellipse") || h.starts_with("at ") || h.contains("-side") || h.contains("-corner")
+        let cx: f64 = 0.5
+        let cy: f64 = 0.5
+        if shaped {
+            let t = split_top(h, ' ')
+            for i in 0..t.len() {
+                if t[i] == "at" {
+                    if i + 1 < t.len() {
+                        if t[i + 1] == "top" || t[i + 1] == "bottom" {
+                            cy = position_part(t[i + 1])?
+                            if i + 2 < t.len() { cx = position_part(t[i + 2])? }
+                        } else {
+                            cx = position_part(t[i + 1])?
+                            if i + 2 < t.len() { cy = position_part(t[i + 2])? }
+                        }
+                    }
+                }
+            }
+        }
+        let from: u64 = if shaped { 1 } else { 0 }
+        return .Some(.Radial {
+            circle: shaped && h.contains("circle"), cx, cy, far: !h.contains("closest-side"),
+            stops: parse_stops(p.view_of()[from..], em)?,
+        })
+    }
+    .None
+}
+
+/// Turns a gradient layer into a paint for the box at (x, y, w, h).
+pub fn bg_paint(bg: Bg, x: f64, y: f64, w: f64, h: f64) -> Option<Paint> {
+    match bg {
+        .Linear { angle, stops } => {
+            let r = angle * std.f64.PI / 180.0
+            let dx = r.sin()
+            let dy = 0.0 - r.cos()
+            let len = (w * dx).abs() + (h * dy).abs()
+            let sx = x + w / 2.0 - dx * len / 2.0
+            let sy = y + h / 2.0 - dy * len / 2.0
+            .Some(.Linear {
+                m: Mat { a: dx * len, b: dy * len, c: 0.0 - dy * len, d: dx * len, e: sx, f: sy },
+                stops: place_stops(stops.view_of(), len),
+            })
+        }
+        .Radial { circle, cx, cy, far, stops } => {
+            let px = cx * w
+            let py = cy * h
+            let ex = if far { px.max(w - px) } else { px.min(w - px) }
+            let ey = if far { py.max(h - py) } else { py.min(h - py) }
+            let k = if far { std.f64.sqrt(2.0) } else { 1.0 }
+            let rc = if far { ex.hypot(ey) } else { ex.min(ey) }
+            let rx = (if circle { rc } else { ex * k }).max(0.01)
+            let ry = (if circle { rc } else { ey * k }).max(0.01)
+            .Some(.Radial { m: Mat { a: rx, d: ry, e: x + px, f: y + py }, stops: place_stops(stops.view_of(), rx) })
+        }
+        .Image(_) => .None
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct Shadow { dx: f64, dy: f64, blur: f64 = 0.0, spread: f64 = 0.0, color: Color = Color {}, inset: bool = false }
+
+pub fn parse_shadows(raw: str, em: f64) -> Option<Vec<Shadow>> {
+    let out: Vec<Shadow> = []
+    if raw.trim() == "none" { return .Some(move out) }
+    for part in split_top(raw, ',') {
+        let nums: Vec<f64> = []
+        let sh = Shadow { dx: 0.0, dy: 0.0 }
+        for t in split_top(part, ' ') {
+            if t == "inset" { sh.inset = true }
+            else if parse_px(t, em) is .Some(v) { nums.push(v) }
+            else { sh.color = parse_color(t)? }
+        }
+        if nums.len() < 2 { return .None }
+        sh.dx = nums[0]
+        sh.dy = nums[1]
+        if nums.len() > 2 { sh.blur = nums[2].max(0.0) }
+        if nums.len() > 3 { sh.spread = nums[3] }
+        out.push(sh)
+    }
+    .Some(move out)
+}
+
+@derive(Copy, Eq, Show)
+pub enum TOp { Move { x: Len, y: Len }, Linear { m: Mat } }
+
+pub fn parse_transform(raw: str, em: f64) -> Option<Vec<TOp>> {
+    let out: Vec<TOp> = []
+    if raw.trim() == "none" { return .Some(move out) }
+    let zero: Len = .Of { px: 0.0, pct: 0.0 }
+    for f in split_top(raw.replace(") ", ")\n"), ' ') {
+        let open = f.find("(") ?? 0
+        if open == 0 { return .None }
+        let name = f[..open]
+        let a = split_top(f[open + 1..f.len() - 1], ',')
+        if a.is_empty() { return .None }
+        if name == "translate" { out.push(.Move { x: parse_len(a[0], em)?, y: if a.len() > 1 { parse_len(a[1], em)? } else { zero } }) }
+        else if name == "translateX" { out.push(.Move { x: parse_len(a[0], em)?, y: zero }) }
+        else if name == "translateY" { out.push(.Move { x: zero, y: parse_len(a[0], em)? }) }
+        else if name == "rotate" { out.push(.Linear(Mat.rotation(hue(a[0])?))) }
+        else if name == "scale" {
+            let x = num(a[0])?
+            out.push(.Linear(Mat.scaling(x, if a.len() > 1 { num(a[1])? } else { x })))
+        }
+        else if name == "scaleX" { out.push(.Linear(Mat.scaling(num(a[0])?, 1.0))) }
+        else if name == "scaleY" { out.push(.Linear(Mat.scaling(1.0, num(a[0])?))) }
+        else if name == "skewX" { out.push(.Linear(Mat { c: (hue(a[0])? * std.f64.PI / 180.0).tan() })) }
+        else if name == "skewY" { out.push(.Linear(Mat { b: (hue(a[0])? * std.f64.PI / 180.0).tan() })) }
+        else { return .None }
+    }
+    .Some(move out)
+}
+
+/// `backgroundColor` and `background-color` both give `background-color`.
+pub fn kebab(name: str) -> str {
+    let out = ""
+    for c in name.trim().chars() {
+        if c >= 'A' && c <= 'Z' {
+            out.push("-")
+            put_char(mut out, c + 32)
+        } else { put_char(mut out, c) }
+    }
+    out
+}
+
+pub fn camel(name: str) -> str {
+    let out = ""
+    let up = false
+    for c in name.chars() {
+        if c == '-' { up = !out.is_empty() }
+        else if up && c >= 'a' && c <= 'z' { put_char(mut out, c - 32); up = false }
+        else { put_char(mut out, c); up = false }
+    }
+    out
+}
+
+/// Parses an inline `style` attribute.
+pub fn parse_inline(s: str) -> Vec<Prop> {
+    let out: Vec<Prop> = []
+    for decl in split_top(s, ';') {
+        let at = decl.find(":") ?? 0
+        if at == 0 { continue }
+        set_prop(mut out, decl[..at], decl[at + 1..])
+    }
+    out
+}
+
+/// Sets a property, moving it to the end so later writes win over earlier shorthands. An empty value removes it.
+pub fn set_prop(mut ps: Vec<Prop>, name: str, value: str) {
+    let key = if name.trim().starts_with("--") { name.trim() } else { kebab(name) }
+    let v = value.replace("!important", "").trim()
+    ps.retain { p => p.name != key }
+    if !v.is_empty() { ps.push(Prop { name: key, value: v }) }
+}
+
+pub fn get_prop(ps: Vec<Prop>, name: str) -> Option<str> {
+    for p in ps { if p.name == name { return .Some(p.value.clone()) } }
+    .None
+}
+
+test "colors" {
+    assert parse_color("#fff") == .Some(rgb_hex(0xffffff))
+    assert parse_color("rgb(255 0 0 / 50%)") == .Some(Color { r: 1.0, a: 0.5 })
+    assert parse_color("RGBA(0, 0, 0, 0.25)") == .Some(Color { a: 0.25 })
+    assert parse_color("hsl(120, 100%, 50%)") == .Some(Color { g: 1.0 })
+    let c = parse_color("oklch(0.628 0.2577 29.23)") ?? Color {}
+    assert c.r > 0.99 && c.g < 0.02 && c.b < 0.02
+    assert parse_color("nope") is .None
+}
+
+test "lengths, calc and shadows" {
+    assert parse_len("calc(100% - 24px)", 16.0) == .Some(.Of { px: -24.0, pct: 1.0 })
+    assert parse_len("1.5rem", 10.0) == .Some(.Of { px: 24.0, pct: 0.0 })
+    let s = parse_shadows("0 1px 2px rgba(0,0,0,.1), inset 0 0 0 1px #000", 16.0) ?? []
+    assert s.len() == 2 && s[1].inset && s[0].blur == 2.0
+}
+
+test "later writes win over earlier shorthands" {
+    let ps = parse_inline("padding: 4px; paddingLeft: 8px; background: url(data:image/png;base64,AA==)")
+    assert ps.len() == 3 && ps[1].name == "padding-left"
+    set_prop(mut ps, "padding", "2px")
+    assert ps[2].name == "padding"
+}
+
+test "gradient stops are spaced evenly" {
+    let c = Color {}
+    let s = place_stops([(.None, 0.0, c), (.None, 0.0, c), (.None, 0.0, c)], 10.0)
+    assert s[1].at == 0.5 && s[2].at == 1.0
+}

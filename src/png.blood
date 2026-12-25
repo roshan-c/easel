@@ -1,0 +1,56 @@
+/// A quick PNG encoder for screenshots, which are looked at once and thrown away.
+namespace easel
+
+priv fn push_be32(mut out: Vec<u8>, v: u64) {
+    for shift in [24u64, 16u64, 8u64, 0u64] { out.push((v >> shift).to_u8()) }
+}
+
+priv fn png_chunk(mut out: Vec<u8>, name: str, data: [u8]) {
+    push_be32(mut out, data.len())
+    let from = out.len()
+    out.push_bytes(name)
+    out.push_bytes(data)
+    push_be32(mut out, std.hash.crc32(out[from..out.len()]).to_u64())
+}
+
+/// Encodes straight RGBA at the fastest compression level, each row as its difference from the one above.
+pub fn png_fast(im: image.Image) -> Vec<u8> {
+    let w = im.w.to_u64()
+    let h = im.h.to_u64()
+    let px: [u8] = im.pixels
+    let clear = false
+    for i in 0..w * h { if px[i * 4 + 3] != 255 { clear = true; break } }
+    let n: u64 = if clear { 4 } else { 3 }
+    let stride = w * n + 1
+    let raw: Vec<u8> = Vec.filled(stride * h, 0u8)
+    for y in 0..h {
+        let to = y * stride
+        let from = y * w * 4
+        raw[to] = 2
+        for x in 0..w {
+            for c in 0..n {
+                let v = px[from + x * 4 + c]
+                raw[to + 1 + x * n + c] = if y == 0 { v } else { v.wrapping_sub(px[from - w * 4 + x * 4 + c]) }
+            }
+        }
+    }
+    let head: Vec<u8> = []
+    push_be32(mut head, w)
+    push_be32(mut head, h)
+    head.push_bytes([8u8, if clear { 6u8 } else { 2u8 }, 0u8, 0u8, 0u8])
+    let out: Vec<u8> = []
+    out.push_bytes(b"\x89PNG\r\n\x1a\n")
+    png_chunk(mut out, "IHDR", head)
+    png_chunk(mut out, "IDAT", std.compress.deflate.deflate_zlib_level(raw, 1))
+    png_chunk(mut out, "IEND", [])
+    out
+}
+
+test "quick PNGs decode to the same pixels" {
+    for alpha in [255u8, 90u8] {
+        let im = image.Image { w: 70, h: 40, pixels: [] }
+        for i in 0..70u64 * 40 { im.pixels.push_bytes([(i % 251).to_u8(), (i / 70).to_u8(), 7u8, alpha]) }
+        let back = image.decode(png_fast(im), image.Caps.default())?
+        assert back.w == 70 && back.h == 40 && back.pixels == im.pixels
+    }
+}

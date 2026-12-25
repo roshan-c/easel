@@ -1,0 +1,971 @@
+/// The tools, shared by the MCP server and the command line.
+namespace easel
+
+pub struct ToolSpec { name: str, about: str, schema: str, read_only: bool }
+
+pub struct Reply { text: str, png: Option<Vec<u8>> = .None }
+
+pub const INSTRUCTIONS: str = """
+    Easel is an infinite canvas for designing app screens and pages, with no window: you draw with HTML
+    and look with screenshot. Each canvas holds artboards (one per screen); each artboard holds layers.
+
+    How to work:
+    1. create_canvas once per project (or list_canvases), then create_artboard per screen: 390x844 phone,
+       768x1024 tablet, 1440x900 desktop. Height "auto" grows with the content.
+    2. write_html into the artboard, one section per call. Every reply lists the new ids and any problem
+       found: content past the artboard's edge, ignored CSS, missing images.
+    3. Say things once. Put colours, spacing and repeated looks in set_styles as variables and classes,
+       then write class="card" and var(--accent). When something repeats (a row, a card, a tab bar), make the
+       first one a component with data-component and mark what differs with data-prop, then copy it in one line:
+         <div class="row" data-component="BookRow"><p data-prop="title">Emma</p><p data-prop="author">Austen</p></div>
+         <component name="BookRow" title="Beloved" author="Toni Morrison">
+       A part cannot be called name, style or class. Copies on every artboard follow the original. A copy can also set style, class and variables:
+       <component name="TabBar" style="--home: var(--accent)">. detach_component makes one independent.
+    4. Look often and fix what you see: pass screenshot: true to any edit to get the image back with it.
+       batch runs several edits as one step. Use update_styles and set_text for small changes instead of
+       rewriting. duplicate_nodes makes variants and further screens.
+    5. export to png, jpg, webp, svg or pdf. PDFs keep text selectable and take one page per artboard.
+       get_html hands a design to whoever builds it.
+
+    What HTML and CSS work: inline styles, classes and variables from set_styles. Flexbox (grow, shrink, basis, wrap, gap, align, justify,
+    order), grid (fr, px, repeat, minmax, auto-fill, spans), block flow, position absolute/relative with
+    insets and z-index (absolute is always relative to the direct parent), margin, padding, min/max sizes,
+    aspect-ratio, calc() with + and -, overflow hidden, border, border-radius, box-shadow, opacity,
+    transform, linear and radial gradients, background url() with size and position (no tiling), object-fit, gradient text through
+    background-clip: text. Text: font-family, size, weight, style, line-height, letter-spacing, align,
+    transform, decoration, tabular-nums, white-space, text-overflow, -webkit-line-clamp.
+    Not supported: <style>, selectors other than .class, filters, backdrop-filter, vw/vh, conic gradients, float, tables.
+
+    Differences from a browser: every box is border-box; no element has default margins; margins do not
+    collapse; pills and buttons mixed with blocks stack, so put them in a flex row. Inter (400 to 700, italic) is the default font; list_fonts shows installed families.
+    Icons: inline <svg> with stroke="currentColor". Emoji do not render, so draw icons instead.
+    Images: <img src="/absolute/path.png"> or a data: URI; they are copied into the canvas.
+    data-name="Header" names a layer. <clone node-id="n12"></clone> copies an existing node.
+    """
+
+const CANVAS: str = r#""canvas":{"type":"string","description":"Canvas id from list_canvases."}"#
+const STYLES: str = r#"{"type":"object","additionalProperties":{"type":["string","number"]},"description":"CSS, camelCase or kebab-case. An empty string removes a property."}"#
+
+const EDITS: [str; 11] = ["create_artboard","write_html","update_styles","set_text","rename_nodes","move_nodes","duplicate_nodes","delete_nodes","set_styles","define_component","detach_component"]
+
+const SHOT: str = r#""screenshot":{"type":"boolean","description":"Also return an image of the artboard after the edit. Saves a separate screenshot call."}"#
+
+priv fn spec(name: str, about: str, props: str, required: str, read_only: bool) -> ToolSpec {
+    let shot = if is_edit(name) || name == "batch" { ",$SHOT" } else { "" }
+    ToolSpec { name: name.clone(), about: about.clone(), schema: "{\"type\":\"object\",\"properties\":{$props$shot},\"required\":[$required]}", read_only }
+}
+
+pub fn tool_specs() -> Vec<ToolSpec> {
+    let node = r#""node":{"type":"string","description":"Node id such as n12."}"#
+    let nodes = r#""nodes":{"type":"array","items":{"type":"string"},"minItems":1}"#
+    let c = r#""canvas""#
+    let names: Vec<str> = []
+    for e in EDITS { names.push(e.clone()) }
+    [
+        spec("list_canvases", "List canvases, most recently changed first.", "", "", true),
+        spec("create_canvas", "Create an empty canvas and return its id.", r#""name":{"type":"string"}"#, r#""name""#, false),
+        spec("get_canvas", "List a canvas's artboards with ids, names, positions and sizes, its components, and its shared styles.", CANVAS, c, true),
+        spec("create_artboard", "Add an artboard (a screen or page) to the right of the others. It is a white column flexbox unless styles say otherwise.",
+            "$CANVAS,\"name\":{\"type\":\"string\"},\"width\":{\"type\":\"number\"},\"height\":{\"type\":[\"number\",\"string\"],\"description\":\"Pixels, or auto to grow with the content.\"},\"styles\":$STYLES,\"class\":{\"type\":\"string\"}",
+            "$c,\"name\",\"width\"", false),
+        spec("write_html", "Turn HTML into layers. mode: append (default) adds inside node; replace swaps node for the HTML; replace_children replaces what is inside; before and after insert next to node.",
+            "$CANVAS,$node,\"html\":{\"type\":\"string\"},\"mode\":{\"type\":\"string\",\"enum\":[\"append\",\"replace\",\"replace_children\",\"before\",\"after\"]}",
+            "$c,\"node\",\"html\"", false),
+        spec("get_tree", "Outline of a subtree: ids, names, text and laid-out boxes (x,y relative to the artboard, then width x height).",
+            "$CANVAS,\"node\":{\"type\":\"string\",\"description\":\"Defaults to the whole canvas.\"},\"depth\":{\"type\":\"integer\"}", c, true),
+        spec("get_html", "The HTML or JSX of a node with the classes and variables it uses. JSX has a function for each component. Use it to hand a design to code.",
+            "$CANVAS,$node,\"format\":{\"type\":\"string\",\"enum\":[\"html\",\"jsx\"]},\"ids\":{\"type\":\"boolean\",\"description\":\"Add data-id attributes.\"}",
+            "$c,\"node\"", true),
+        spec("update_styles", "Change inline CSS on nodes, or their classes. Other properties stay as they are. left and top move an artboard.",
+            "$CANVAS,\"updates\":{\"type\":\"array\",\"items\":{\"type\":\"object\",\"properties\":{$nodes,\"styles\":$STYLES,\"class\":{\"type\":\"string\",\"description\":\"Replaces the node's classes.\"}},\"required\":[\"nodes\"]}}",
+            "$c,\"updates\"", false),
+        spec("set_text", "Replace the text of text nodes, keeping their style. On a component copy, prop names the part to change.",
+            "$CANVAS,\"updates\":{\"type\":\"array\",\"items\":{\"type\":\"object\",\"properties\":{$node,\"text\":{\"type\":\"string\"},\"prop\":{\"type\":\"string\"}},\"required\":[\"node\",\"text\"]}}",
+            "$c,\"updates\"", false),
+        spec("rename_nodes", "Name layers and artboards.",
+            "$CANVAS,\"updates\":{\"type\":\"array\",\"items\":{\"type\":\"object\",\"properties\":{$node,\"name\":{\"type\":\"string\"}},\"required\":[\"node\",\"name\"]}}",
+            "$c,\"updates\"", false),
+        spec("move_nodes", "Move nodes into a parent at an index (default: the end). Ids stay the same.",
+            "$CANVAS,$nodes,\"parent\":{\"type\":\"string\"},\"index\":{\"type\":\"integer\",\"minimum\":0}", "$c,\"nodes\",\"parent\"", false),
+        spec("duplicate_nodes", "Copy nodes with everything inside. A copied artboard lands to the right of the others.",
+            "$CANVAS,$nodes,\"parent\":{\"type\":\"string\",\"description\":\"Defaults to each node's own parent.\"}", "$c,\"nodes\"", false),
+        spec("delete_nodes", "Delete nodes and everything inside them. undo brings them back.", "$CANVAS,$nodes", "$c,\"nodes\"", false),
+        spec("set_styles", "Set the canvas's shared variables and classes, as CSS. Everything that uses them changes on every artboard. Rules you leave out stay; an empty rule or value removes one.",
+            "$CANVAS,\"css\":{\"type\":\"string\",\"description\":\":root { --accent: #1e3a8a } .card { padding: 16px; background: white }\"}", "$c,\"css\"", false),
+        spec("define_component", "Make an existing layer the original of a component, as data-component does in write_html. props names the texts and images that copies can change.",
+            "$CANVAS,$node,\"name\":{\"type\":\"string\",\"description\":\"Such as BookRow.\"},\"props\":{\"type\":\"object\",\"additionalProperties\":{\"type\":\"string\"},\"description\":\"Part name to node id: {\\\"title\\\":\\\"n13\\\"}\"}", "$c,\"node\",\"name\"", false),
+        spec("detach_component", "Turn component copies into ordinary layers that no longer follow the original. On an original, detaches every copy and removes the component.", "$CANVAS,$nodes", "$c,\"nodes\"", false),
+        spec("batch", "Run several edits as one: one save, one undo step, and nothing is saved if any of them fails. Each edit is an editing tool's name plus its own arguments, without canvas. Ids made by one edit are not known to the next.",
+            "$CANVAS,\"edits\":{\"type\":\"array\",\"minItems\":1,\"items\":{\"type\":\"object\",\"properties\":{\"tool\":{\"type\":\"string\",\"enum\":${std.json.encode(names)}}},\"required\":[\"tool\"],\"additionalProperties\":true}}",
+            "$c,\"edits\"", false),
+        spec("find_nodes", "Find nodes whose text or name contains a string, or whose CSS contains one (for example a color).",
+            "$CANVAS,\"text\":{\"type\":\"string\"},\"style\":{\"type\":\"string\",\"description\":\"Matched against 'name: value'.\"}", c, true),
+        spec("screenshot", "Render a node, an artboard, or the whole canvas to an image and look at it.",
+            "$CANVAS,\"node\":{\"type\":\"string\",\"description\":\"Defaults to the whole canvas.\"},\"scale\":{\"type\":\"number\",\"description\":\"Default 1; 2 for detail. The longest side is capped at 2000 pixels.\"}", c, true),
+        spec("export", "Write nodes to files and return the paths. Defaults to every artboard. A pdf holds all of them, one page each; other formats write one file per node.",
+            "$CANVAS,\"nodes\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"format\":{\"type\":\"string\",\"enum\":[\"png\",\"jpg\",\"webp\",\"svg\",\"pdf\",\"html\"]},\"scale\":{\"type\":\"number\",\"description\":\"Pixels per CSS pixel for png, jpg and webp. Default 2.\"},\"path\":{\"type\":\"string\",\"description\":\"Absolute output file, or folder. Defaults to the canvas's exports folder.\"}",
+            "$c,\"format\"", false),
+        spec("list_fonts", "Font families that can be used, optionally only those containing a string.", r#""query":{"type":"string"}"#, "", true),
+        spec("undo", "Undo the last change to a canvas.", CANVAS, c, false),
+        spec("redo", "Redo the last undone change.", CANVAS, c, false),
+    ]
+}
+
+// ---------------------------------------------------------------- arguments
+
+priv fn arg_str(v: std.json.Value, key: str) -> Option<str> {
+    match v.get_view(key) { .Some(x) => scalar(x), .None => .None }
+}
+
+priv fn scalar(x: std.json.Value) -> Option<str> {
+    if x.as_str() is .Some(s) { return .Some(s) }
+    if x.is_number() || x.is_bool() { .Some(x.encode()) } else { .None }
+}
+
+priv fn need_str(v: std.json.Value, key: str) -> str fails { EditError } {
+    match arg_str(v, key) { .Some(s) => s, .None => fail bad("missing \"$key\"") }
+}
+
+priv fn arg_num(v: std.json.Value, key: str) -> Option<f64> { match arg_str(v, key) { .Some(s) => parse_px(s, 16.0), .None => .None } }
+
+priv fn arg_nodes(v: std.json.Value, d: Doc, key: str) -> Vec<u64> fails { EditError } {
+    let out: Vec<u64> = []
+    let .Some(list) = v.get_view(key) else { fail bad("missing \"$key\"") }
+    if list.as_str() is .Some(one) { out.push(d.find(one)?); return out }
+    for i in 0..list.len() {
+        if list.at_view(i) is .Some(x) { out.push(d.find(scalar(x) ?? "")?) }
+    }
+    if out.is_empty() { fail bad("\"$key\" is empty") }
+    out
+}
+
+priv fn apply_styles(mut n: Node, v: std.json.Value, mut added: Vec<Prop>) {
+    if v.as_str() is .Some(css) {
+        for p in parse_inline(css) { set_prop(mut n.styles, p.name, p.value); added.push(p.clone()) }
+        return
+    }
+    if v is .Object { keys, values } {
+        for i in 0..keys.len() {
+            let value = scalar(values.get(i)) ?? ""
+            set_prop(mut n.styles, keys.get(i), value)
+            if !value.is_empty() { added.push(Prop { name: kebab(keys.get(i)), value }) }
+        }
+    }
+}
+
+priv fn updates(v: std.json.Value) -> Vec<std.json.Value> fails { EditError } {
+    let .Some(list) = v.get_view("updates") else { fail bad("missing \"updates\"") }
+    let out: Vec<std.json.Value> = []
+    for i in 0..list.len() { if list.at_view(i) is .Some(x) { out.push(x.to_owned()) } }
+    out
+}
+
+// ---------------------------------------------------------------- views of the layout
+
+priv fn round(v: f64) -> i64 { v.round().to_i64() }
+
+priv fn build(d: Doc, boards: Vec<u64>, dir: str, mut fs: Fonts) -> Builder needs { std.sys.Fs } {
+    if d.shares() { build_flat(d.flat(boards), boards, dir, mut fs) } else { build_flat(d, boards, dir, mut fs) }
+}
+
+/// Lays out artboards that have no classes, variables or copies left in them.
+priv fn build_flat(d: Doc, boards: Vec<u64>, dir: str, mut fs: Fonts) -> Builder needs { std.sys.Fs } {
+    let b = Builder.new(d)
+    for id in boards { if id != 0 { b.layout(d, id, dir, mut fs) } }
+    b
+}
+
+/// Absolute position of a node: canvas coordinates for artboards, plus offsets inside.
+priv fn origin(d: Doc, l: Layout, id: u64) -> Pt {
+    let p = Pt { x: 0.0, y: 0.0 }
+    let i = id
+    while i != 0 && i != GONE { p.x += l.boxes[i].x; p.y += l.boxes[i].y; i = d.nodes[i].parent }
+    p
+}
+
+priv fn tree_line(d: Doc, l: Layout, id: u64, depth: u64, max: u64, ox: f64, oy: f64, mut out: str) {
+    let n: view Node = d.nodes[id]
+    let b = l.boxes[id]
+    for _ in 0..depth { out.push("  ") }
+    let kind = if !n.of.is_empty() { "<${n.of}>" } else { match n.kind { .Frame => n.tag.clone(), .Text => "text", .Image => "img", .Svg => "svg" } }
+    out.push("n$id $kind")
+    for c in n.classes { out.push(".$c") }
+    if !n.component.is_empty() { out.push(" (original of ${n.component})") }
+    if !n.prop.is_empty() { out.push(" {${n.prop}}") }
+    for a in n.args { out.push(" ${a.name}=\"${clip_text(a.value, 40)}\"") }
+    if !n.name.is_empty() { out.push(" [${n.name}]") }
+    if n.kind is .Text { out.push(" \"${clip_text(n.text().replace("\n", "⏎"), 48)}\"") }
+    out.push(" ${round(ox + b.x)},${round(oy + b.y)} ${round(b.w)}x${round(b.h)}")
+    if depth >= max && !n.kids.is_empty() { out.push(" (${n.kids.len()} inside)\n"); return }
+    out.push("\n")
+    for k in n.kids { tree_line(d, l, k, depth + 1, max, ox + b.x, oy + b.y, mut out) }
+}
+
+/// Names a node for the agent. Layers from `real` up came out of a copy, so they go by the copy's id.
+priv fn node_ref(d: Doc, id: u64, real: u64) -> str {
+    let i = id
+    while i >= real && i != GONE { i = d.nodes[i].parent }
+    if i == id { "n$id" } else { "in copy n$i, layer" }
+}
+
+/// Reports what a designer would notice: content past the artboard, and text wider than its box.
+priv fn problems(d: Doc, real: u64, b: Builder, id: u64, board: u64, ox: f64, oy: f64, clipped: bool, mut out: Vec<str>) {
+    let n: view Node = d.nodes[id]
+    let s: view Style = b.l.styles[id]
+    if s.display is .None || out.len() >= 8 { return }
+    let me = node_ref(d, id, real)
+    let q = b.l.boxes[id]
+    let x = if id == board { 0.0 } else { ox + q.x }
+    let y = if id == board { 0.0 } else { oy + q.y }
+    let a = b.l.boxes[board]
+    if id != board && !clipped && !(s.position is .Absolute) {
+        let right = x + q.w - a.w
+        let down = y + q.h - a.h
+        if right > 1.0 { out.push("$me (${clip_text(n.label(), 30)}) runs ${round(right)}px past the artboard's right edge"); return }
+        if down > 1.0 { out.push("$me (${clip_text(n.label(), 30)}) runs ${round(down)}px past the artboard's bottom edge"); return }
+        if x < -1.0 { out.push("$me (${clip_text(n.label(), 30)}) starts ${round(0.0 - x)}px left of the artboard"); return }
+    }
+    if n.kind is .Text && !s.ellipsis {
+        let inner = q.w - s.pad[1] - s.pad[3] - s.border[1] - s.border[3]
+        let (tw, th) = lines_size(b.l.lines[id])
+        let ih = q.h - s.pad[0] - s.pad[2] - s.border[0] - s.border[2]
+        if tw > inner + 1.0 { out.push("$me text \"${clip_text(n.text(), 24)}\" is ${round(tw - inner)}px wider than its box") }
+        else if th > ih + 2.0 && s.h is .Of { .. } { out.push("$me text \"${clip_text(n.text(), 24)}\" is ${round(th - ih)}px taller than its box") }
+    }
+    let inside = clipped || s.clip && id != board
+    for k in n.kids { problems(d, real, b, k, board, x, y, inside, mut out) }
+}
+
+/// The state of the artboards touched by an edit, for the reply.
+priv fn report(d: Doc, touched: Vec<u64>, dir: str, mut fs: Fonts) -> str needs { std.sys.Fs } {
+    let boards: Vec<u64> = []
+    for id in touched {
+        if !d.exists(id) || id == 0 { continue }
+        let a = d.artboard(id)
+        if !boards.contains(a) { boards.push(a) }
+    }
+    if d.shares() { report_flat(d.flat(boards), d.nodes.len(), boards, dir, mut fs) } else { report_flat(d, d.nodes.len(), boards, dir, mut fs) }
+}
+
+priv fn report_flat(d: Doc, real: u64, boards: Vec<u64>, dir: str, mut fs: Fonts) -> str needs { std.sys.Fs } {
+    let b = build_flat(d, boards, dir, mut fs)
+    let out = ""
+    for a in boards {
+        out.push("artboard n$a (${d.nodes[a].label()}) is now ${round(b.l.boxes[a].w)}x${round(b.l.boxes[a].h)}\n")
+        let bad_news: Vec<str> = []
+        problems(d, real, b, a, a, 0.0, 0.0, false, mut bad_news)
+        for p in bad_news { out.push("problem: $p\n") }
+    }
+    for i in b.bad_images { out.push("problem: cannot read image ${clip_text(i, 80)}\n") }
+    out
+}
+
+priv fn note_unknown(d: Doc, props: Vec<Prop>, mut out: str) {
+    let known: Vec<Prop> = []
+    let missing: Vec<str> = []
+    for p in props {
+        if sub_vars(p.value, d.vars, 0) is .Some(v) { known.push(Prop { name: p.name.clone(), value: v }); continue }
+        // A variable without a shared value may still be set on some layer.
+        let used: Vec<str> = []
+        var_names(p.value, mut used)
+        for u in used { if !missing.contains(u) && get_prop(d.vars, u).is_none() && !d.sets_var(u) { missing.push(u.clone()) } }
+    }
+    if !missing.is_empty() { out.push("note: no value for ${std.text.join(missing, ", ")}; set_styles defines variables\n") }
+    let bad_props = unknown_props(known)
+    if !bad_props.is_empty() { out.push("ignored CSS: ${std.text.join(bad_props, "; ")}\n") }
+}
+
+priv fn all_props(d: Doc, id: u64, mut out: Vec<Prop>) {
+    for p in d.nodes[id].styles { if !out.contains(p) { out.push(p.clone()) } }
+    for r in d.nodes[id].runs { for p in r.styles { if !out.contains(p) { out.push(p.clone()) } } }
+    for k in d.nodes[id].kids { all_props(d, k, mut out) }
+}
+
+priv fn Doc.sets_var(d: Doc, name: str) -> bool {
+    for n in d.nodes { if get_prop(n.styles, name).is_some() { return true } }
+    for c in d.classes { if get_prop(c.styles, name).is_some() { return true } }
+    false
+}
+
+/// Copies images used in `ps` into the canvas.
+priv fn adopt_urls(mut ps: Vec<Prop>, p: Place) needs { std.sys.Fs } fails { EditError } {
+    for i in 0..ps.len() {
+        let v = ps[i].value.clone()
+        if v.starts_with("url(") && v.ends_with(")") { ps[i].value = "url(${p.adopt(unquote(v[4..v.len() - 1]))?})" }
+    }
+}
+
+/// Is part `prop` of component `name` an image?
+priv fn is_image_part(d: Doc, name: str, prop: str) -> bool {
+    let .Some(main) = d.original(name) else { return false }
+    for q in d.parts(main) { if q.0 == prop && d.nodes[q.1].kind is .Image { return true } }
+    false
+}
+
+/// Copies images used under `id` into the canvas.
+priv fn adopt_images(mut d: Doc, id: u64, p: Place) needs { std.sys.Fs } fails { EditError } {
+    if d.nodes[id].kind is .Image { d.nodes[id].src = p.adopt(d.nodes[id].src)? }
+    adopt_urls(mut d.nodes[id].styles, p)?
+    for i in 0..d.nodes[id].args.len() {
+        if is_image_part(d, d.nodes[id].of, d.nodes[id].args[i].name) { d.nodes[id].args[i].value = p.adopt(d.nodes[id].args[i].value)? }
+    }
+    for k in d.nodes[id].kids.clone() { adopt_images(mut d, k, p)? }
+}
+
+/// A free spot to the right of every artboard.
+priv fn free_x(d: Doc, b: Builder) -> f64 {
+    let x: f64 = 0.0
+    for k in d.nodes[0].kids { let q = b.l.boxes[k]; if q.w > 0.0 { x = x.max(q.x + q.w + 80.0) } }
+    x
+}
+
+// ---------------------------------------------------------------- output
+
+/// Draws `id` (0 for the whole canvas) and returns the scene with its bounds.
+priv fn scene_for(d: Doc, id: u64, dir: str, mut fs: Fonts) -> (Scene, Box4) needs { std.sys.Fs } fails { EditError } {
+    if !d.shares() { return scene_flat(d, id, dir, mut fs)? }
+    let boards: Vec<u64> = if id == 0 { d.nodes[0].kids.clone() } else { [d.artboard(id)] }
+    scene_flat(d.flat(boards), id, dir, mut fs)?
+}
+
+priv fn scene_flat(d: Doc, id: u64, dir: str, mut fs: Fonts) -> (Scene, Box4) needs { std.sys.Fs } fails { EditError } {
+    if id != 0 {
+        let b = build_flat(d, [d.artboard(id)], dir, mut fs)
+        let q = b.l.boxes[id]
+        if q.w < 0.5 || q.h < 0.5 { fail bad("n$id has no size, so there is nothing to draw") }
+        b.draw(d, id, 0.0, 0.0, dir, fs)
+        return (move b.scene, Box4 { x: 0.0, y: 0.0, w: q.w, h: q.h })
+    }
+    let kids = d.nodes[0].kids.clone()
+    if kids.is_empty() { fail bad("the canvas is empty; create_artboard first") }
+    let b = build_flat(d, kids, dir, mut fs)
+    let x0: f64 = 1e18
+    let y0: f64 = 1e18
+    let x1: f64 = -1e18
+    let y1: f64 = -1e18
+    for k in kids {
+        let q = b.l.boxes[k]
+        x0 = x0.min(q.x)
+        y0 = y0.min(q.y)
+        x1 = x1.max(q.x + q.w)
+        y1 = y1.max(q.y + q.h)
+    }
+    let r = Box4 { x: x0 - 40.0, y: y0 - 60.0, w: x1 - x0 + 80.0, h: y1 - y0 + 100.0 }
+    b.scene.ops.push(.Fill { path: rect_path(r.x, r.y, r.w, r.h, Radii {}), paint: .Solid(rgb_hex(0xe8e8ea)), evenodd: false })
+    let label = Style { size: 14.0, color: rgb_hex(0x6b7280) }
+    for k in kids {
+        let q = b.l.boxes[k]
+        let p = shape([Run { text: "${d.nodes[k].label()}  n$k" }], label, mut fs)
+        let pen = q.x
+        for it in p.items {
+            b.scene.ops.push(.Text { font: it.font, size: 14.0, y: q.y - 12.0, glyphs: [Glyph { g: it.g, cp: it.cp, x: pen, adv: it.adv }], paint: .Solid(label.color) })
+            pen += it.adv
+        }
+        b.draw(d, k, q.x, q.y, dir, fs)
+    }
+    (move b.scene, r)
+}
+
+priv fn encoded(r: Result<Vec<u8>, image.Error>) -> Vec<u8> fails { EditError } {
+    match r { .Ok(v) => v.clone(), .Err(_) => fail bad("the image is too large to encode; lower the scale") }
+}
+
+priv fn shoot(d: Doc, id: u64, scale: f64, cap: f64, dir: str, mut fs: Fonts) -> image.Image needs { std.sys.Fs, std.tasks.Tasks } fails { EditError } {
+    let (sc, r) = scene_for(d, id, dir, mut fs)?
+    let k = scale.max(0.05).min(8.0)
+    if cap > 0.0 { k = k.min(cap / r.w.max(r.h)) }
+    if r.w * k * r.h * k > 60_000_000.0 { fail bad("that would be ${round(r.w * k)}x${round(r.h * k)} pixels; lower the scale") }
+    render(sc, r.x, r.y, r.w, r.h, k, fs)
+}
+
+/// A node as plain HTML with copies written out in full, and the CSS it uses.
+priv fn page_html(d: Doc, id: u64, ids: u64) -> (str, str) {
+    let boards: Vec<u64> = if id == 0 { d.nodes[0].kids.clone() } else { [d.artboard(id)] }
+    let tops: Vec<u64> = if id == 0 { boards.clone() } else { [id] }
+    let o = d.opened(boards)
+    let (css, _) = o.used(tops)
+    let body = ""
+    for k in tops { o.markup(k, false, ids, 0, mut body) }
+    (move css, move body)
+}
+
+/// A node as JSX, after the CSS and the component functions it uses.
+priv fn page_jsx(d: Doc, id: u64, ids: u64) -> str {
+    let tops: Vec<u64> = if id == 0 { d.nodes[0].kids.clone() } else { [id] }
+    let (css, comps) = d.used(tops)
+    let out = if css.is_empty() { "" } else { "/* styles.css\n$css*/\n\n" }
+    for c in comps { d.write_component(c, mut out) }
+    for k in tops { d.markup(k, true, ids, 0, mut out) }
+    out
+}
+
+/// Swaps references to the canvas's images for data URIs, so the HTML file stands alone.
+priv fn embed_assets(page: str, dir: str) -> str needs { std.sys.Fs } {
+    let out = ""
+    let first = true
+    for part in page.split("assets/") {
+        if first { out.push(part); first = false; continue }
+        let n: u64 = 0
+        let b: [u8] = part
+        while n < b.len() && b[n] != '"' && b[n] != ')' && b[n] != '&' { n += 1 }
+        let name = part[..n].clone()
+        let data: Option<Vec<u8>> = try std.sys.Fs.read(std.path.join(dir, "assets/$name"))
+        if data is .Some(bytes) {
+            let kind = if name.ends_with(".jpg") || name.ends_with(".jpeg") { "jpeg" } else if name.ends_with(".webp") { "webp" } else { "png" }
+            out.push("data:image/$kind;base64,${std.enc.base64_str(bytes, .Standard)}${part[n..]}")
+        } else { out.push("assets/$part") }
+    }
+    out
+}
+
+priv fn export(d: Doc, p: Place, a: std.json.Value, mut fs: Fonts) -> str needs { std.sys.Fs, std.tasks.Tasks } fails { EditError } {
+    let fmt = std.text.lower(need_str(a, "format")?)
+    if fmt == "jpeg" { fmt = "jpg" }
+    let ids = if a.get_view("nodes").is_some() { arg_nodes(a, d, "nodes")? } else { d.nodes[0].kids.clone() }
+    if ids.is_empty() { fail bad("the canvas is empty; there is nothing to export") }
+    let scale = arg_num(a, "scale") ?? 2.0
+    let path = arg_str(a, "path") ?? std.path.join(p.dir, "exports")
+    if !path.starts_with("/") { fail bad("path must be absolute") }
+    let is_file = std.text.lower(path).ends_with(".$fmt") || fmt == "jpg" && std.text.lower(path).ends_with(".jpeg")
+    if is_file && ids.len() > 1 && fmt != "pdf" { fail bad("${ids.len()} nodes need a folder, not one .$fmt file") }
+    let folder = if is_file { std.path.parent(path) ?? "/" } else { path.clone() }
+    make_dir(folder)?
+    let done: Vec<str> = []
+    if fmt == "pdf" {
+        let pdf = Pdf.new()
+        for id in ids {
+            // Each artboard is its own page; the canvas itself is one large page.
+            let (sc, r) = scene_for(d, id, p.dir, mut fs)?
+            pdf.page(sc, r.x, r.y, r.w, r.h, fs)
+        }
+        let file = if is_file { path.clone() } else { std.path.join(folder, "${p.name}.pdf") }
+        write_file(file, Pdf.finish(move pdf, d.name, fs))?
+        return "$file\n"
+    }
+    for id in ids {
+        let base = if id == 0 { p.name.clone() } else { slug(d.nodes[id].label()) }
+        let file = if is_file { path.clone() } else { std.path.join(folder, "$base.$fmt") }
+        if done.contains(file) { file = std.path.join(folder, "$base-n$id.$fmt") }
+        let bytes: Vec<u8> = []
+        if fmt == "svg" {
+            let (sc, r) = scene_for(d, id, p.dir, mut fs)?
+            let text = scene_svg(sc, r.x, r.y, r.w, r.h, fs) catch { _ => fail bad("cannot encode an image inside the SVG") }
+            bytes = std.bytes.of_str(text)
+        } else if fmt == "html" {
+            let (css, body) = page_html(d, id, 0)
+            let page = "<!doctype html>\n<meta charset=\"utf-8\">\n<title>${escape_html(d.nodes[id].label())}</title>\n<style>*{box-sizing:border-box;margin:0;padding:0}body{font-family:Inter,system-ui,sans-serif}button,input,textarea,select{font:inherit;color:inherit;background:none;border:0}a{color:inherit;text-decoration:none}ul,ol{list-style:none}h1,h2,h3,h4,h5,h6{font-size:inherit;font-weight:inherit}img,svg{display:block}\n$css</style>\n$body"
+            bytes = std.bytes.of_str(embed_assets(page, p.dir))
+        } else {
+            let im = shoot(d, id, scale, 0.0, p.dir, mut fs)?
+            bytes = if fmt == "png" { encoded(try image.png_encode(im))? }
+                else if fmt == "webp" { encoded(try image.webp_encode(im))? }
+                else if fmt == "jpg" {
+                    let flat = image.flatten_rgba(im, 0xffffff) catch { _ => fail bad("the image is too large to encode; lower the scale") }
+                    encoded(try image.jpeg_encode(flat, 92))?
+                } else { fail bad("format must be png, jpg, webp, svg, pdf or html") }
+        }
+        write_file(file, bytes)?
+        done.push(file)
+    }
+    "${std.text.join(done, "\n")}\n"
+}
+
+// ---------------------------------------------------------------- dispatch
+
+priv fn need_holder(d: Doc, id: u64) fails { EditError } {
+    let n: view Node = d.nodes[id]
+    if !n.of.is_empty() { fail bad("n$id is a copy of ${n.of}. Edit the original, n${d.original(n.of) ?? 0}, to change every copy, or detach_component first") }
+    if n.kind is .Image | .Svg { fail bad("n$id is an image and cannot hold layers") }
+}
+
+priv fn need_no_loops(d: Doc) fails { EditError } {
+    if d.looping() is .Some(name) { fail bad("$name cannot contain a copy of itself") }
+}
+
+priv fn note_kept(d: Doc, kept: Vec<u64>, mut out: str) {
+    for m in kept { out.push("note: copies still use ${d.nodes[m].component}, so its original n$m was kept off the artboards; edit it there as usual\n") }
+}
+
+/// Applies an editing tool to `d`. Returns the nodes touched and text for the reply.
+priv fn edit(name: str, a: std.json.Value, mut d: Doc, p: Place, mut fs: Fonts) -> (Vec<u64>, str) needs { std.sys.Fs } fails { EditError } {
+    let out = ""
+    let touched: Vec<u64> = []
+    if name == "create_artboard" {
+        let b = build(d, d.nodes[0].kids, p.dir, mut fs)
+        let st = parse_inline(ARTBOARD)
+        set_prop(mut st, "left", "${round(free_x(d, b))}px")
+        set_prop(mut st, "top", "0px")
+        let w = arg_num(a, "width") ?? 0.0
+        if w < 1.0 || w > 20_000.0 { fail bad("width must be between 1 and 20000 pixels") }
+        set_prop(mut st, "width", "${round(w)}px")
+        if arg_num(a, "height") is .Some(h) { if h > 0.0 { set_prop(mut st, "height", "${round(h.min(50_000.0))}px") } }
+        let node = Node { id: 0, name: need_str(a, "name")?, styles: move st }
+        let added: Vec<Prop> = []
+        if arg_str(a, "class") is .Some(names) { node.set_classes(split_classes(names)) }
+        if a.get_view("styles") is .Some(v) { apply_styles(mut node, v, mut added) }
+        note_unknown(d, added, mut out)
+        let id = d.add(move node, 0, GONE)
+        adopt_images(mut d, id, p)?
+        out.push("created artboard n$id\n")
+        touched.push(id)
+    } else if name == "write_html" {
+        let at = d.find(need_str(a, "node")?)?
+        let mode = arg_str(a, "mode") ?? "append"
+        let html = need_str(a, "html")?
+        let inside = mode == "append" || mode == "replace_children"
+        if !inside && mode != "replace" && mode != "before" && mode != "after" { fail bad("mode must be append, replace, replace_children, before or after") }
+        let target = if inside { at } else { d.nodes[at].parent }
+        if at == 0 || target == 0 { fail bad("write_html works inside an artboard; use create_artboard for a new screen, and replace_children to redo one") }
+        need_holder(d, target)?
+        // Old layers go after the new ones are in, so components they define can be used by the new HTML.
+        let old: Vec<u64> = if mode == "replace_children" { d.nodes[at].kids.clone() } else if mode == "replace" { [at] } else { [] }
+        if mode == "replace_children" { d.nodes[at].runs.clear(); d.nodes[at].kind = .Frame }
+        if d.nodes[target].kind is .Text {
+            // Adding boxes to a text node: its text becomes the first child.
+            let runs = std.mem.take(mut d.nodes[target].runs)
+            d.nodes[target].kind = .Frame
+            let prop = std.mem.take(mut d.nodes[target].prop)
+            let _ = d.add(Node { id: 0, kind: .Text, tag: "span", runs: move runs, prop }, target, 0)
+        }
+        let (ids, notes) = d.import_html(html, target, old)?
+        if ids.is_empty() && mode != "replace_children" { fail bad("the HTML has nothing to draw") }
+        if !inside {
+            let ix: u64 = 0
+            for i in 0..d.nodes[target].kids.len() { if d.nodes[target].kids[i] == at { ix = i } }
+            if mode == "after" { ix += 1 }
+            for k in ids { d.nodes[target].kids.retain { x => x != k } }
+            for i in 0..ids.len() { let _ = try d.nodes[target].kids.insert(ix + i, ids[i]) }
+        }
+        if mode == "replace" && ids.len() == 1 && d.nodes[ids[0]].of.is_empty() {
+            // The new layer takes over what the old one was to a component.
+            if d.nodes[ids[0]].component.is_empty() { d.nodes[ids[0]].component = std.mem.take(mut d.nodes[at].component) }
+            if d.nodes[ids[0]].prop.is_empty() { d.nodes[ids[0]].prop = d.nodes[at].prop.clone() }
+        }
+        for k in old { note_kept(d, d.remove(k), mut out) }
+        need_no_loops(d)?
+        let props: Vec<Prop> = []
+        for k in ids { adopt_images(mut d, k, p)?; all_props(d, k, mut props) }
+        for k in ids { touched.push(k) }
+        if ids.is_empty() { touched.push(target) }
+        for n in notes { out.push("note: $n\n") }
+        note_unknown(d, props, mut out)
+        let b = build(d, [d.artboard(target)], p.dir, mut fs)
+        let o = origin(d, b.l, target)
+        let board = b.l.boxes[d.artboard(target)]
+        for k in ids { tree_line(d, b.l, k, 0, 3, o.x - board.x, o.y - board.y, mut out) }
+    } else if name == "update_styles" {
+        let added: Vec<Prop> = []
+        for u in updates(a)? {
+            let class = arg_str(u, "class")
+            if class.is_none() && u.get_view("styles").is_none() { fail bad("each update needs \"styles\" or \"class\"") }
+            for id in arg_nodes(u, d, "nodes")? {
+                if id == 0 { fail bad("the canvas itself has no styles") }
+                if class is .Some(names) { d.nodes[id].set_classes(split_classes(names)) }
+                if u.get_view("styles") is .Some(st) { apply_styles(mut d.nodes[id], st, mut added) }
+                adopt_images(mut d, id, p)?
+                touched.push(id)
+            }
+        }
+        note_unknown(d, added, mut out)
+    } else if name == "set_text" {
+        for u in updates(a)? {
+            let id = d.find(need_str(u, "node")?)?
+            let text = need_str(u, "text")?
+            if !d.nodes[id].of.is_empty() {
+                let of = d.nodes[id].of.clone()
+                let main = d.original(of) ?? 0
+                let props = d.prop_names(main)
+                let prop = arg_str(u, "prop") ?? ""
+                if !props.contains(prop) { fail bad("n$id is a copy of $of; give \"prop\", one of: ${std.text.join(props, ", ")}. To change every copy, edit the original n$main") }
+                let value = if is_image_part(d, of, prop) { p.adopt(text)? } else { text }
+                d.nodes[id].args.retain { x => x.name != prop }
+                d.nodes[id].args.push(Prop { name: prop, value })
+                touched.push(id)
+                continue
+            }
+            if d.nodes[id].kind is .Image | .Svg || !d.nodes[id].kids.is_empty() || id == 0 { fail bad("n$id is not a text node; get_tree shows which are") }
+            d.nodes[id].put(text)
+            touched.push(id)
+        }
+    } else if name == "rename_nodes" {
+        for u in updates(a)? {
+            let id = d.find(need_str(u, "node")?)?
+            if id == 0 { d.name = need_str(u, "name")? } else { d.nodes[id].name = need_str(u, "name")? }
+            touched.push(id)
+        }
+    } else if name == "move_nodes" {
+        let to = d.find(need_str(a, "parent")?)?
+        need_holder(d, to)?
+        if !(d.nodes[to].kind is .Frame) { fail bad("n$to cannot hold layers") }
+        let at = (arg_num(a, "index") ?? 1e9).max(0.0).to_u64()
+        for id in arg_nodes(a, d, "nodes")? {
+            if id == 0 || d.inside(to, id) { fail bad("n$id cannot move into itself") }
+            if to == 0 && d.nodes[id].parent != 0 { fail bad("only artboards sit directly on the canvas") }
+            touched.push(d.artboard(id))
+            d.detach(id)
+            let _ = try d.nodes[to].kids.insert(umin(at, d.nodes[to].kids.len()), id)
+            d.nodes[id].parent = to
+            touched.push(id)
+            at += 1
+        }
+    } else if name == "duplicate_nodes" {
+        for id in arg_nodes(a, d, "nodes")? {
+            if id == 0 { fail bad("the canvas cannot be duplicated") }
+            let own = d.nodes[id].parent
+            let to = if arg_str(a, "parent") is .Some(s) { d.find(s)? } else { own }
+            need_holder(d, to)?
+            if d.inside(to, id) || !(d.nodes[to].kind is .Frame) || to == 0 && own != 0 { fail bad("n$id cannot be copied into n$to") }
+            let ix = GONE
+            if to == own && to != 0 { for i in 0..d.nodes[to].kids.len() { if d.nodes[to].kids[i] == id { ix = i + 1 } } }
+            let x: f64 = 0.0
+            if to == 0 { x = free_x(d, build(d, d.nodes[0].kids, p.dir, mut fs)) }
+            let new = d.duplicate(id, to, ix)
+            if to == 0 { set_prop(mut d.nodes[new].styles, "left", "${round(x)}px") }
+            out.push("n$id copied to n$new\n")
+            need_no_loops(d)?
+            let b = build(d, [d.artboard(new)], p.dir, mut fs)
+            tree_line(d, b.l, new, 0, 4, 0.0 - b.l.boxes[new].x, 0.0 - b.l.boxes[new].y, mut out)
+            touched.push(new)
+        }
+    } else if name == "delete_nodes" {
+        for id in arg_nodes(a, d, "nodes")? {
+            if id == 0 { fail bad("the canvas itself cannot be deleted") }
+            if !d.exists(id) { continue }
+            let board = d.artboard(id)
+            note_kept(d, d.remove(id), mut out)
+            touched.push(board)
+        }
+        out.push("deleted\n")
+    } else if name == "set_styles" {
+        let (vars, classes, skipped) = parse_sheet(need_str(a, "css")?)
+        if vars.is_empty() && classes.is_empty() { fail bad("the css has no rules to use; write :root { --name: value } and .name { ... }") }
+        adopt_urls(mut vars, p)?
+        for i in 0..classes.len() { adopt_urls(mut classes[i].styles, p)? }
+        d.set_sheet(vars, classes)
+        let props: Vec<Prop> = []
+        for c in classes { for q in c.styles { if !props.contains(q) { props.push(q.clone()) } } }
+        note_unknown(d, props, mut out)
+        for x in skipped { out.push("note: ignored $x; only :root variables and .class rules work\n") }
+        out.push("shared variables: ${d.vars.len()}, classes: ${d.classes.len()}\n")
+    } else if name == "define_component" {
+        let id = d.find(need_str(a, "node")?)?
+        let to = need_str(a, "name")?
+        if id == 0 || d.nodes[0].kids.contains(id) { fail bad("n$id is an artboard; pick a layer inside it") }
+        if !d.nodes[id].of.is_empty() { fail bad("n$id is already a copy of ${d.nodes[id].of}") }
+        check_component(to)?
+        if d.original(to) is .Some(other) { if other != id { fail bad("$to already exists as n$other") } }
+        let was = d.nodes[id].component.clone()
+        if !was.is_empty() { for c in d.copies(was) { d.nodes[c].of = to.clone() } }
+        d.nodes[id].component = to.clone()
+        if a.get_view("props") is .Some(v) {
+            if v is .Object { keys, values } {
+                for i in 0..keys.len() {
+                    let part = d.find(scalar(values.get(i)) ?? "")?
+                    check_prop(keys.get(i))?
+                    if !d.inside(part, id) || !d.nodes[part].is_part() { fail bad("n$part must be a text or an image inside n$id") }
+                    d.nodes[part].prop = keys.get(i).clone()
+                }
+            }
+        }
+        need_no_loops(d)?
+        let names = d.prop_names(id)
+        out.push("n$id is now $to${if names.is_empty() { ", with no parts that copies can change" } else { ", with parts: ${std.text.join(names, ", ")}" }}\n")
+        touched.push(id)
+    } else if name == "detach_component" {
+        for id in arg_nodes(a, d, "nodes")? {
+            let own = d.nodes[id].component.clone()
+            if d.nodes[id].of.is_empty() && own.is_empty() { fail bad("n$id is not a component or a copy of one") }
+            let list: Vec<u64> = if own.is_empty() { [id] } else { d.copies(own) }
+            for c in list {
+                d.open_copy(c)
+                touched.push(c)
+                out.push("n$c is now ordinary layers\n")
+            }
+            if !own.is_empty() {
+                for q in d.parts(id) { d.nodes[q.1].prop = "" }
+                d.nodes[id].component = ""
+                // An original kept only for its copies has no use now.
+                if d.nodes[id].parent == 0 { let _ = d.remove(id) } else { touched.push(id) }
+                out.push("$own is no longer a component\n")
+            }
+        }
+    } else { fail bad("no tool \"$name\"") }
+    (move touched, move out)
+}
+
+/// Applies a list of edits to `d` in order, stopping at the first that fails.
+priv fn edits(a: std.json.Value, mut d: Doc, p: Place, mut fs: Fonts) -> (Vec<u64>, str) needs { std.sys.Fs } fails { EditError } {
+    let .Some(list) = a.get_view("edits") else { fail bad("missing \"edits\"") }
+    let touched: Vec<u64> = []
+    let out = ""
+    for i in 0..list.len() {
+        let .Some(one) = list.at_view(i) else { break }
+        let name = need_str(one, "tool")?
+        let (ids, said) = edit(name, one, mut d, p, mut fs) catch {
+            EditError { message } => fail bad("edit ${i + 1} ($name): $message; nothing was saved")
+        }
+        for id in ids { touched.push(id) }
+        out.push(said)
+    }
+    if list.len() == 0 { fail bad("\"edits\" is empty") }
+    (move touched, move out)
+}
+
+priv fn is_edit(name: str) -> bool {
+    for e in EDITS { if e == name { return true } }
+    false
+}
+
+/// Adds the artboards that a shared style or component changed from afar.
+priv fn add_changed(old: Doc, d: Doc, mut touched: Vec<u64>) {
+    let a = old.flat(old.nodes[0].kids)
+    let b = d.flat(d.nodes[0].kids)
+    for k in d.nodes[0].kids {
+        if old.nodes[0].kids.contains(k) && !same_look(a, k, b, k) { touched.push(k) }
+    }
+}
+
+/// Runs one tool.
+pub fn call_tool(name: str, a: std.json.Value, home: str, mut fs: Fonts) -> Reply needs { std.sys.Fs, std.tasks.Tasks } fails { EditError } {
+    if name == "list_canvases" {
+        let out = ""
+        for e in list_canvases(home) { out.push("${e.id}: ${e.name} (${e.path}, changed ${std.time.format_rfc3339(e.modified)})\n") }
+        if out.is_empty() { out = "no canvases yet; create_canvas makes one\n" }
+        return Reply { text: out }
+    }
+    if name == "create_canvas" {
+        let p = create_canvas(home, need_str(a, "name")?)?
+        return Reply { text: "created canvas ${p.name} in ${p.dir}\n" }
+    }
+    if name == "list_fonts" {
+        fs.scan()
+        let q = std.text.lower(arg_str(a, "query") ?? "")
+        let names: Vec<str> = []
+        for f in fs.faces { if std.text.lower(f.family).contains(q) && !names.contains(f.family) { names.push(f.family.clone()) } }
+        names.sort()
+        return Reply { text: if names.is_empty() { "no matching fonts" } else { std.text.join(names, ", ") } }
+    }
+    let p = place(home, need_str(a, "canvas")?)?
+    if is_edit(name) || name == "batch" {
+        // Read, change and write under one lock, so parallel agents cannot lose each other's work.
+        let (d, touched, text) = p.lock_and { => {
+            let d = p.load()?
+            // With nothing shared, an edit cannot change another artboard.
+            let old: Option<Doc> = if d.shares() { .Some(d.clone()) } else { .None }
+            let (touched, said) = if name == "batch" { edits(a, mut d, p, mut fs)? } else { edit(name, a, mut d, p, mut fs)? }
+            p.commit(d)?
+            if old is .Some(was) { add_changed(was, d, mut touched) }
+            let text = "$said${report(d, touched, p.dir, mut fs)}"
+            (move d, move touched, move text)
+        } }?
+        if (arg_str(a, "screenshot") ?? "false") != "true" { return Reply { text } }
+        // One artboard when the edit stayed in one, otherwise the whole canvas.
+        let boards: Vec<u64> = []
+        for id in touched {
+            let b = if id != 0 && d.exists(id) { d.artboard(id) } else { 0 }
+            if !boards.contains(b) { boards.push(b) }
+        }
+        let id = if boards.len() == 1 { boards[0] } else { 0 }
+        // The edit is already saved, so a picture that cannot be drawn must not look like a failure.
+        let im: Option<image.Image> = try shoot(d, id, 1.0, 2000.0, p.dir, mut fs)
+        return match im {
+            .Some(got) => Reply { text, png: .Some(png_fast(got)) }
+            .None => Reply { text: "${text}saved, but there is nothing to draw yet\n" }
+        }
+    }
+    if name == "undo" || name == "redo" {
+        p.lock_and { => p.travel(name == "undo")? }?
+        return Reply { text: "done\n" }
+    }
+    let d = p.load()?
+    if name == "get_canvas" {
+        let b = build(d, d.nodes[0].kids, p.dir, mut fs)
+        let count: u64 = 0
+        for i in 1..d.nodes.len() { if d.exists(i) { count += 1 } }
+        let out = "${d.name} (canvas ${p.name}): ${d.nodes[0].kids.len()} artboards, $count nodes, in ${p.dir}\n"
+        for k in d.nodes[0].kids { tree_line(d, b.l, k, 0, 0, 0.0, 0.0, mut out) }
+        for i in 1..d.nodes.len() {
+            if d.nodes[i].component.is_empty() { continue }
+            let c = d.nodes[i].component.clone()
+            let props = d.prop_names(i)
+            out.push("component $c: original n$i, ${d.copies(c).len()} copies${if props.is_empty() { "" } else { ", parts: ${std.text.join(props, ", ")}" }}\n")
+        }
+        out.push(sheet_css(d.vars, d.classes))
+        return Reply { text: out }
+    }
+    if name == "get_tree" {
+        let id = d.find(arg_str(a, "node") ?? "root")?
+        let depth = (arg_num(a, "depth") ?? 6.0).max(0.0).to_u64()
+        let boards: Vec<u64> = if id == 0 { d.nodes[0].kids.clone() } else { [d.artboard(id)] }
+        let b = build(d, boards, p.dir, mut fs)
+        let out = ""
+        if id == 0 { for k in boards { tree_line(d, b.l, k, 0, depth, 0.0 - b.l.boxes[k].x, 0.0 - b.l.boxes[k].y, mut out) } }
+        else {
+            let o = origin(d, b.l, id)
+            let q = b.l.boxes[id]
+            let r = b.l.boxes[boards[0]]
+            tree_line(d, b.l, id, 0, depth, o.x - q.x - r.x, o.y - q.y - r.y, mut out)
+        }
+        return Reply { text: if out.is_empty() { "the canvas is empty\n" } else { out } }
+    }
+    if name == "get_html" {
+        let id = d.find(need_str(a, "node")?)?
+        let jsx = (arg_str(a, "format") ?? "html") == "jsx"
+        let ids: u64 = if (arg_str(a, "ids") ?? "false") == "true" { d.nodes.len() } else { 0 }
+        if jsx { return Reply { text: page_jsx(d, id, ids) } }
+        let (css, body) = page_html(d, id, ids)
+        return Reply { text: if css.is_empty() { move body } else { "<style>\n$css</style>\n$body" } }
+    }
+    if name == "find_nodes" {
+        let text = std.text.lower(arg_str(a, "text") ?? "")
+        let style = std.text.lower(arg_str(a, "style") ?? "")
+        if text.is_empty() && style.is_empty() { fail bad("give \"text\" or \"style\" to search for") }
+        let out = ""
+        for i in 1..d.nodes.len() {
+            if !d.exists(i) { continue }
+            let n: view Node = d.nodes[i]
+            let css = style_attr(n.styles)
+            for r in n.runs { css.push("; ${style_attr(r.styles)}"); for c in r.classes { css.push(" .$c") } }
+            for c in n.classes { css.push(" .$c") }
+            let words = n.text()
+            for q in n.args { words.push(" ${q.value}") }
+            if !text.is_empty() && !std.text.lower(words).contains(text) && !std.text.lower(n.name).contains(text) { continue }
+            if !style.is_empty() && !std.text.lower(css).contains(style) { continue }
+            out.push("n$i ${n.label()} (in n${d.artboard(i)} ${d.nodes[d.artboard(i)].label()})\n")
+        }
+        return Reply { text: if out.is_empty() { "nothing matches\n" } else { out } }
+    }
+    if name == "screenshot" {
+        let id = d.find(arg_str(a, "node") ?? "root")?
+        let im = shoot(d, id, arg_num(a, "scale") ?? 1.0, 2000.0, p.dir, mut fs)?
+        return Reply { text: "${im.w}x${im.h}", png: .Some(png_fast(im)) }
+    }
+    if name == "export" { return Reply { text: export(d, p, a, mut fs)? } }
+    fail bad("no tool \"$name\"")
+}
+
+priv fn ask(home: str, mut fs: Fonts, name: str, args: str) -> Reply needs { std.sys.Fs, std.tasks.Tasks } fails { EditError, std.json.Bad } {
+    call_tool(name, std.json.Value.parse(args)?, home, mut fs)?
+}
+
+test "draw a screen, edit it, and export every format" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let t = std.test.TempDir.with_prefix("easel")?
+        defer std.test.TempDir.close_quiet(move t)
+        let home = t.path()
+        let fs = Fonts.open("fonts", [])?
+        let _ = ask(home, mut fs, "create_canvas", "{\"name\":\"App\"}")?
+        let _ = ask(home, mut fs, "create_artboard", "{\"canvas\":\"app\",\"name\":\"Home\",\"width\":200,\"height\":100}")?
+        let r = ask(home, mut fs, "write_html", "{\"canvas\":\"app\",\"node\":\"n1\",\"html\":\"<div style='width:300px;flex-shrink:0;filter:blur(1px)'>Hi <b>there</b></div>\"}")?
+        assert r.text.contains("ignored CSS: filter")
+        assert r.text.contains("100px past the artboard's right edge")
+        assert ask(home, mut fs, "screenshot", "{\"canvas\":\"app\",\"node\":\"n1\",\"scale\":2}")?.text == "400x200"
+        for f in ["png", "jpg", "webp", "svg", "pdf", "html"] {
+            let _ = ask(home, mut fs, "export", "{\"canvas\":\"app\",\"format\":\"$f\"}")?
+            let name = if f == "pdf" { "app" } else { "home" }
+            assert std.sys.Fs.read(std.path.join(home, "app/exports/$name.$f"))?.len() > 100
+        }
+        let _ = ask(home, mut fs, "delete_nodes", "{\"canvas\":\"app\",\"nodes\":[\"n2\"]}")?
+        let _ = ask(home, mut fs, "undo", "{\"canvas\":\"app\"}")?
+        assert ask(home, mut fs, "find_nodes", "{\"canvas\":\"app\",\"text\":\"hi there\"}")?.text.contains("n2")
+    }
+}
+
+test "batch: one undo step, nothing saved on failure, image on request" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let t = std.test.TempDir.with_prefix("easel")?
+        defer std.test.TempDir.close_quiet(move t)
+        let home = t.path()
+        let fs = Fonts.open("fonts", [])?
+        let _ = ask(home, mut fs, "create_canvas", "{\"name\":\"App\"}")?
+        let _ = ask(home, mut fs, "create_artboard", "{\"canvas\":\"app\",\"name\":\"Home\",\"width\":200,\"height\":100}")?
+        let r = ask(home, mut fs, "write_html", "{\"canvas\":\"app\",\"node\":\"n1\",\"html\":\"<p>one</p><p>two</p>\",\"screenshot\":true}")?
+        assert r.png.is_some()
+        let bad_one: Result<Reply, EditError> = try call_tool("batch", std.json.Value.parse("{\"canvas\":\"app\",\"edits\":[{\"tool\":\"delete_nodes\",\"nodes\":[\"n2\"]},{\"tool\":\"set_text\",\"updates\":[{\"node\":\"n99\",\"text\":\"x\"}]}]}")?, home, mut fs)
+        assert bad_one is .Err(_)
+        assert ask(home, mut fs, "get_tree", "{\"canvas\":\"app\"}")?.text.contains("one")
+        let b = ask(home, mut fs, "batch", "{\"canvas\":\"app\",\"edits\":[{\"tool\":\"delete_nodes\",\"nodes\":[\"n2\"]},{\"tool\":\"set_text\",\"updates\":[{\"node\":\"n3\",\"text\":\"three\"}]}]}")?
+        assert b.png.is_none()
+        let _ = ask(home, mut fs, "undo", "{\"canvas\":\"app\"}")?
+        let tree = ask(home, mut fs, "get_tree", "{\"canvas\":\"app\"}")?.text
+        assert tree.contains("one") && tree.contains("two")
+    }
+}
+
+/// Runs a tool on canvas "app" with single quotes standing for double ones in `args`.
+priv fn on_app(home: str, mut fs: Fonts, name: str, args: str) -> str needs { std.sys.Fs, std.tasks.Tasks } fails { EditError, std.json.Bad } {
+    ask(home, mut fs, name, "{\"canvas\":\"app\"${if args.is_empty() { "" } else { "," }}${args.replace("'", "\"")}}")?.text
+}
+
+test "shared styles and components follow their original across artboards" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let t = std.test.TempDir.with_prefix("easel")?
+        defer std.test.TempDir.close_quiet(move t)
+        let home = t.path()
+        let fs = Fonts.open("fonts", [])?
+        let _ = ask(home, mut fs, "create_canvas", "{\"name\":\"App\"}")?
+        for n in ["One", "Two"] { let _ = on_app(home, mut fs, "create_artboard", "'name':'$n','width':200,'height':300")? }
+        let _ = on_app(home, mut fs, "set_styles", "'css':':root{--gap:10px} .row{padding:var(--gap);font-size:20px} .big{height:50px}'")?
+        // A class beats the tag's own size, and an inline style beats the class.
+        let one = on_app(home, mut fs, "write_html", "'node':'n1','html':'<div class=row data-component=Row><h1 class=row data-prop=title style=height:30px>A</h1></div><component name=Row title=B><component name=Row title=C nope=1>'")?
+        assert one.contains("Row has no part \"nope\"; it has: title")
+        assert one.contains("n5 <Row> title=\"B\" 0,50 200x50")
+        let two = on_app(home, mut fs, "write_html", "'node':'n2','html':'<component name=Row style=height:80px>'")?
+        assert two.contains("0,0 200x80")
+
+        // An artboard's white background is only a default.
+        let _ = on_app(home, mut fs, "set_styles", "'css':'.page{background:red}'")?
+        let _ = on_app(home, mut fs, "update_styles", "'updates':[{'nodes':['n2'],'class':'page'}]")?
+        assert !on_app(home, mut fs, "get_html", "'node':'n2'")?.contains("#ffffff")
+
+        // Changing the variable reaches both artboards.
+        let v = on_app(home, mut fs, "set_styles", "'css':':root{--gap:20px}'")?
+        assert v.contains("artboard n1") && v.contains("artboard n2")
+        assert on_app(home, mut fs, "get_tree", "'node':'n5'")?.contains("0,80 200x80")
+        // So does changing the original.
+        assert on_app(home, mut fs, "update_styles", "'updates':[{'nodes':['n4'],'class':'big','styles':{'height':''}}]")?.contains("artboard n2")
+        assert on_app(home, mut fs, "get_tree", "'node':'n5'")?.contains("200x90")
+
+        let jsx = on_app(home, mut fs, "get_html", "'node':'n1','format':'jsx'")?
+        assert jsx.contains("function Row({ title = \"A\", style })") && jsx.contains(">{title}</h1>") && jsx.contains("<Row title=\"B\" />")
+        let html = on_app(home, mut fs, "get_html", "'node':'n1','ids':true")?
+        assert html.contains(".row {") && html.contains("data-id=\"n5\"") && !html.contains("component")
+
+        // The original outlives its artboard while copies use it, and is still editable.
+        let gone = on_app(home, mut fs, "delete_nodes", "'nodes':['n1']")?
+        assert gone.contains("original n3 was kept")
+        assert on_app(home, mut fs, "set_text", "'updates':[{'node':'n4','text':'Z'}]")?.contains("artboard n2")
+        let _ = on_app(home, mut fs, "detach_component", "'nodes':['n3']")?
+        assert on_app(home, mut fs, "get_tree", "")?.contains("\"Z\"")
+        assert !on_app(home, mut fs, "get_canvas", "")?.contains("component Row")
+    }
+}
+
+test "components: replacing, refusing loops, and editing copies" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let t = std.test.TempDir.with_prefix("easel")?
+        defer std.test.TempDir.close_quiet(move t)
+        let home = t.path()
+        let fs = Fonts.open("fonts", [])?
+        let _ = ask(home, mut fs, "create_canvas", "{\"name\":\"App\"}")?
+        let _ = on_app(home, mut fs, "create_artboard", "'name':'One','width':200,'height':300")?
+        let _ = on_app(home, mut fs, "write_html", "'node':'n1','html':'<p>A</p><p>B</p>'")?
+        assert on_app(home, mut fs, "define_component", "'node':'n2','name':'Row','props':{'title':'n2'}")?.contains("parts: title")
+        let _ = on_app(home, mut fs, "duplicate_nodes", "'nodes':['n2']")?
+        assert on_app(home, mut fs, "set_text", "'updates':[{'node':'n4','prop':'title','text':'Mine'}]")?.contains("artboard n1")
+        for wrong in [("set_text", "'updates':[{'node':'n4','text':'x'}]"), ("write_html", "'node':'n4','html':'<p>x</p>'"),
+            ("write_html", "'node':'n2','html':'<component name=Row>'"), ("write_html", "'node':'n1','html':'<p data-component=Row>x</p>'"),
+            ("write_html", "'node':'n1','html':'<component name=No>'"), ("define_component", "'node':'n3','name':'row'")] {
+            let r: Result<str, EditError> = try { on_app(home, mut fs, wrong.0, wrong.1) catch { std.json.Bad { .. } => fail bad("json"), _ => ? } }
+            assert r is .Err(_)
+        }
+        // New HTML in place of the original becomes the original, and redoing a screen may define it again.
+        assert on_app(home, mut fs, "write_html", "'node':'n2','mode':'replace','html':'<div><p data-prop=title>new</p><p>more</p></div>'")?.contains("(original of Row)")
+        let html = on_app(home, mut fs, "get_html", "'node':'n4'")?
+        assert html.contains("Mine") && html.contains("more")
+        let again = on_app(home, mut fs, "write_html", "'node':'n1','mode':'replace_children','html':'<p data-component=Row data-prop=title>x</p><component name=Row title=y>'")?
+        assert again.contains("title=\"y\"") && !again.contains("kept off")
+        let _ = on_app(home, mut fs, "undo", "")?
+        assert on_app(home, mut fs, "get_html", "'node':'n4'")?.contains("Mine")
+    }
+}

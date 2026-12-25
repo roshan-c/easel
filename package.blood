@@ -1,0 +1,11 @@
+Package {
+    name: "easel"
+    version: "0.1.0"
+    entry: "easel.main"
+    toolchain: "0.0.22"
+    deps: [
+        Dep { name: "image", source: .Blood }
+        // MCP is not in the 0.0.22 release tag yet, so it is pinned to a commit.
+        Dep { name: "mcp", source: .Git { url: "https://github.com/anomalyco/blood.git", rev: "ad605d574102a018e93c3e8542d550655444a87d", path: "pkg/mcp" } }
+    ]
+}
