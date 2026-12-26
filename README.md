@@ -2,7 +2,7 @@
 
 basically, i don't believe [Paper](https://paper.design) should even exist as a product. it opened its alpha in september 2025, and you couldn't point an agent at it through a local MCP server until march 2026. what do you mean? it's a design tool "for teams shipping with agents"! and even now, the local server needs their desktop app running before an agent can read or write anything.
 
-and why are they charging for an infinite canvas? a glorified infinite canvas! the free plan gives your agents 100 MCP tool calls a week, and after that it's $20 a month per editor ([prices](https://paper.design/pricing) as of december 2026).
+and why are they charging for an infinite canvas? a glorified infinite canvas! the free plan gives your agents 100 MCP tool calls a week, and after that it's $16 a month per editor if you pay yearly ([prices](https://paper.design/pricing) as of december 2026).
 
 then there's [Sketch](https://github.com/michaelshimeles/sketch), an open take on the same idea. sketch is slop. easel is equally slop, but it's mindful slop, which will then be used to make more slop, but hopefully still mindful slop.
 
