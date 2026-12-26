@@ -1,0 +1,99 @@
+/// Design guides loaded on demand by the `get_guide` tool.
+/// Searches `$EASEL_GUIDES`, `~/.easel/guides`, `~/.easel/guides/built-in` and `./guides` in order.
+/// Installing only writes to `built-in`, so a user's own `.md` files are never replaced.
+namespace easel
+
+pub struct GuideEntry { topic: str, summary: str, path: str }
+
+pub fn guide_dirs() -> Vec<str> needs { std.sys.Env } {
+    let dirs: Vec<str> = []
+    if std.sys.Env.var_non_empty("EASEL_GUIDES") is .Some(d) { dirs.push(d) }
+    if std.sys.Env.var_non_empty("HOME") is .Some(h) {
+        dirs.push(std.path.join(h, ".easel/guides"))
+        dirs.push(std.path.join(h, ".easel/guides/built-in"))
+    }
+    dirs.push("guides")
+    dirs
+}
+
+priv fn first_line(text: str) -> str {
+    let i: Option<u64> = try std.text.find(text, "\n")
+    let line = match i {
+        .Some(n) => text[0..n].clone(),
+        .None => text.clone(),
+    }
+    let s = line.trim().clone()
+    if s.starts_with("# ") { s[2..].trim().clone() } else { s }
+}
+
+pub fn list_guides(dirs: Vec<str>) -> Vec<GuideEntry> needs { std.sys.Fs } {
+    let out: Vec<GuideEntry> = []
+    let seen: Vec<str> = []
+    for dir in dirs {
+        let entries = std.sys.Fs.list(dir) ?? []
+        for e in entries {
+            if !e.name.ends_with(".md") || e.name.len() <= 3 { continue }
+            let topic = std.text.lower(e.name[0..e.name.len() - 3])
+            if seen.contains(topic) { continue }
+            let path = std.path.join(dir, e.name)
+            let text: Option<str> = try std.sys.Fs.read_text(path)
+            if text is .Some(body) {
+                seen.push(topic.clone())
+                out.push(GuideEntry { topic, summary: first_line(body), path })
+            }
+        }
+    }
+    out.sort_by { a, b =>
+        if a.topic == "craft" && b.topic != "craft" { .Less }
+        else if b.topic == "craft" && a.topic != "craft" { .Greater }
+        else { a.topic.cmp(b.topic) }
+    }
+    out
+}
+
+pub fn read_guide(topic: str, dirs: Vec<str>) -> str needs { std.sys.Fs } fails { EditError } {
+    let name = std.text.lower(topic.trim())
+    if name.ends_with(".md") && name.len() > 3 { name = name[0..name.len() - 3].clone() }
+    if name.is_empty() || name == "list" {
+        let list = list_guides(dirs)
+        if list.is_empty() { return "no design guides found; set EASEL_GUIDES or run ./install.sh\n" }
+        let out = "Available design guides (call get_guide with a topic):\n"
+        for g in list { out.push("- ${g.topic}: ${g.summary}\n") }
+        return out
+    }
+    if name.contains("/") || name.contains("\\") || name.contains("..") {
+        fail bad("invalid guide topic \"$topic\"")
+    }
+    for g in list_guides(dirs) {
+        if g.topic == name {
+            return std.sys.Fs.read_text(g.path) catch {
+                std.sys.IoError { .. } => fail bad("cannot read guide \"$name\""),
+                std.Malformed { .. } => fail bad("guide \"$name\" is not UTF-8"),
+            }
+        }
+    }
+    let avail: Vec<str> = []
+    for g in list_guides(dirs) { avail.push(g.topic.clone()) }
+    if avail.is_empty() { fail bad("no guide \"$topic\" (no guides installed)") }
+    fail bad("no guide \"$topic\"; available: ${std.text.join(avail, ", ")}")
+}
+
+test "read_guide lists the bundled guides, prefers a user's own and rejects traversal" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let t = std.test.TempDir.with_prefix("easel-guides")?
+        defer std.test.TempDir.close_quiet(move t)
+        let own = t.path()
+        std.sys.Fs.write_atomic(std.path.join(own, "craft.md"), std.bytes.of_str("# House style\nOnly green.\n"))?
+        std.sys.Fs.write_atomic(std.path.join(own, "brand.md"), std.bytes.of_str("# Our brand\n"))?
+        let dirs: Vec<str> = [own.clone(), "guides"]
+        let listed = read_guide("", dirs)?
+        for topic in ["craft", "mobile", "web", "dashboard", "editorial", "brand"] {
+            assert listed.contains("- $topic: ")
+        }
+        assert listed.contains("- craft: House style")
+        assert read_guide("Craft.md", dirs)? == "# House style\nOnly green.\n"
+        assert read_guide("craft", ["guides"])? == std.sys.Fs.read_text("guides/craft.md")?
+        let bad_path: Result<str, EditError> = try { read_guide("../README", dirs)? }
+        assert bad_path is .Err(_)
+    }
+}

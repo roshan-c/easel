@@ -10,6 +10,8 @@ pub const INSTRUCTIONS: str = """
     and look with screenshot. Each canvas holds artboards (one per screen); each artboard holds layers.
 
     How to work:
+    0. Before designing, call get_guide("craft") and the guide for what you are making (call get_guide
+       with no topic to list them: mobile, web, dashboard, editorial).
     1. create_canvas once per project (or list_canvases), then create_artboard per screen: 390x844 phone,
        768x1024 tablet, 1440x900 desktop. Height "auto" grows with the content.
     2. write_html into the artboard, one section per call. Every reply lists the new ids and any problem
@@ -105,6 +107,7 @@ pub fn tool_specs() -> Vec<ToolSpec> {
             "$CANVAS,\"nodes\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"format\":{\"type\":\"string\",\"enum\":[\"png\",\"jpg\",\"webp\",\"svg\",\"pdf\",\"html\"]},\"scale\":{\"type\":\"number\",\"description\":\"Pixels per CSS pixel for png, jpg and webp. Default 2.\"},\"path\":{\"type\":\"string\",\"description\":\"Absolute output file, or folder. Defaults to the canvas's exports folder.\"}",
             "$c,\"format\"", false),
         spec("list_fonts", "Font families that can be used, optionally only those containing a string.", r#""query":{"type":"string"}"#, "", true),
+        spec("get_guide", "Read a design guide before drawing. Omit topic to list available guides; pass a topic (such as craft, mobile, web, dashboard, editorial) to read it.", r#""topic":{"type":"string","description":"Guide name, or omit to list all guides."}"#, "", true),
         spec("undo", "Undo the last change to a canvas.", CANVAS, c, false),
         spec("redo", "Redo the last undone change.", CANVAS, c, false),
     ]
@@ -740,7 +743,10 @@ priv fn matches(d: Doc, a: std.json.Value) -> Vec<u64> fails { EditError } {
 }
 
 /// Runs one tool.
-pub fn call_tool(name: str, a: std.json.Value, home: str, mut fs: Fonts) -> Reply needs { std.sys.Fs, std.tasks.Tasks, std.sys.Clock } fails { EditError } {
+pub fn call_tool(name: str, a: std.json.Value, home: str, mut fs: Fonts) -> Reply needs { std.sys.Fs, std.sys.Env, std.tasks.Tasks, std.sys.Clock } fails { EditError } {
+    if name == "get_guide" {
+        return Reply { text: read_guide(arg_str(a, "topic") ?? "", guide_dirs())? }
+    }
     if name == "list_canvases" {
         let out = ""
         for e in list_canvases(home) { out.push("${e.id}: ${e.name} (${e.path}, changed ${std.time.format_rfc3339(e.modified)})\n") }
@@ -846,7 +852,7 @@ pub fn call_tool(name: str, a: std.json.Value, home: str, mut fs: Fonts) -> Repl
     fail bad("no tool \"$name\"")
 }
 
-priv fn ask(home: str, mut fs: Fonts, name: str, args: str) -> Reply needs { std.sys.Fs, std.tasks.Tasks, std.sys.Clock } fails { EditError, std.json.Bad } {
+priv fn ask(home: str, mut fs: Fonts, name: str, args: str) -> Reply needs { std.sys.Fs, std.sys.Env, std.tasks.Tasks, std.sys.Clock } fails { EditError, std.json.Bad } {
     call_tool(name, std.json.Value.parse(args)?, home, mut fs)?
 }
 
@@ -874,7 +880,7 @@ test "draw a screen, edit it, and export every format" {
 }
 
 /// Runs a tool on canvas "app" with single quotes standing for double ones in `args`.
-priv fn on_app(home: str, mut fs: Fonts, name: str, args: str) -> str needs { std.sys.Fs, std.tasks.Tasks, std.sys.Clock } fails { EditError, std.json.Bad } {
+priv fn on_app(home: str, mut fs: Fonts, name: str, args: str) -> str needs { std.sys.Fs, std.sys.Env, std.tasks.Tasks, std.sys.Clock } fails { EditError, std.json.Bad } {
     ask(home, mut fs, name, "{\"canvas\":\"app\"${if args.is_empty() { "" } else { "," }}${args.replace("'", "\"")}}")?.text
 }
 

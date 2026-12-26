@@ -206,12 +206,12 @@ priv fn script(code: str, ms: u64, mut d: Doc, p: Place, mut fs: Fonts) -> (Vec<
 }
 
 /// Runs a script on canvas "app".
-priv fn run_js(home: str, mut fs: Fonts, code: str) -> str needs { std.sys.Fs, std.tasks.Tasks, std.sys.Clock } fails { EditError, std.json.Bad } {
+priv fn run_js(home: str, mut fs: Fonts, code: str) -> str needs { std.sys.Fs, std.sys.Env, std.tasks.Tasks, std.sys.Clock } fails { EditError, std.json.Bad } {
     ask(home, mut fs, "script", "{\"canvas\":\"app\",\"code\":${std.json.encode(code)}}")?.text
 }
 
 /// The message of a script that has to fail.
-priv fn js_error(home: str, mut fs: Fonts, code: str) -> str needs { std.sys.Fs, std.tasks.Tasks, std.sys.Clock } fails { std.json.Bad } {
+priv fn js_error(home: str, mut fs: Fonts, code: str) -> str needs { std.sys.Fs, std.sys.Env, std.tasks.Tasks, std.sys.Clock } fails { std.json.Bad } {
     try { let _ = run_js(home, mut fs, code)?; "it did not fail" } catch { EditError { message } => message.clone(), _ => ? }
 }
 

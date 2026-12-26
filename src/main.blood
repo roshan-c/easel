@@ -15,6 +15,7 @@ const USAGE: str = """
 
     Canvases live in ~/Documents/Easel, or $$EASEL_HOME.
     Fonts are found through $$EASEL_FONTS, then ~/.easel/fonts, then ./fonts.
+    Guides are found through $$EASEL_GUIDES, then ~/.easel/guides, then its built-in folder, then ./guides.
 
     """
 
@@ -47,7 +48,7 @@ priv fn send(mut session: mcp.Session) needs { std.sys.Stdio } fails { std.sys.I
     }
 }
 
-priv fn answer(call: mcp.Tool.Call, home: str, mut fs: Fonts) -> mcp.Tool.Result needs { std.tasks.Tasks, std.sys.Clock, std.sys.Fs } {
+priv fn answer(call: mcp.Tool.Call, home: str, mut fs: Fonts) -> mcp.Tool.Result needs { std.tasks.Tasks, std.sys.Clock, std.sys.Fs, std.sys.Env } {
     let raw = if call.arguments_raw.trim().is_empty() { "{}" } else { call.arguments_raw.clone() }
     try {
         let r = call_tool(call.name, std.json.Value.parse(raw)?, home, mut fs)?
@@ -61,7 +62,7 @@ priv fn answer(call: mcp.Tool.Call, home: str, mut fs: Fonts) -> mcp.Tool.Result
     }
 }
 
-priv fn serve(home: str, mut fs: Fonts) needs { std.tasks.Tasks, std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { mcp.Error, std.sys.IoError } {
+priv fn serve(home: str, mut fs: Fonts) needs { std.tasks.Tasks, std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Stdio } fails { mcp.Error, std.sys.IoError } {
     let tools: Vec<mcp.Tool> = []
     for t in tool_specs() {
         let tool = mcp.Tool.new(t.name.clone(), t.about.clone(), mcp.Schema.parse(t.schema)?)
