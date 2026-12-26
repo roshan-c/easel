@@ -98,8 +98,8 @@ An agent can change a lot at once by writing JavaScript for the `script` tool. T
 
 ```js
 const home = create_artboard({ name: "Books", width: 390, height: "auto" })
-for (const title of ["Emma", "Beloved", "Dune"])
-  write_html({ node: home.id, html: `<p style="padding:16px;color:#1e3a8a">${title}</p>` })
+const rows = ["Emma", "Beloved", "Dune"].map(title => `<p style="padding:16px;color:#1e3a8a">${title}</p>`)
+write_html({ node: home.id, html: rows.join("") })
 
 const blue = find_nodes({ style: "#1e3a8a" })
 update_styles({ updates: [{ nodes: blue.map(n => n.id), styles: { color: "#b91c1c" } }] })

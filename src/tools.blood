@@ -94,8 +94,8 @@ pub fn tool_specs() -> Vec<ToolSpec> {
         spec("define_component", "Make an existing layer the original of a component, as data-component does in write_html. props names the texts and images that copies can change.",
             "$CANVAS,$node,\"name\":{\"type\":\"string\",\"description\":\"Such as BookRow.\"},\"props\":{\"type\":\"object\",\"additionalProperties\":{\"type\":\"string\"},\"description\":\"Part name to node id: {\\\"title\\\":\\\"n13\\\"}\"}", "$c,\"node\",\"name\"", false),
         spec("detach_component", "Turn component copies into ordinary layers that no longer follow the original. On an original, detaches every copy and removes the component.", "$CANVAS,$nodes", "$c,\"nodes\"", false),
-        spec("script", "Run JavaScript that calls the other tools as functions, for loops, bulk changes and edits that need the ids of earlier ones. One save and one undo step; if it throws, nothing is saved. Calls take the tool's arguments without canvas and return data: edits give {id, ids, notes}; find_nodes a list of {id, name, text, artboard}; get_tree a node {id, kind, name, text, component, x, y, width, height, children}, or a list of artboards without node; get_canvas {name, artboards, components, css}; get_html a string. undo, redo, export, screenshot and create_canvas are not available. return a value to see it.",
-            "$CANVAS,\"code\":{\"type\":\"string\",\"description\":\"const home = create_artboard({name: 'Home', width: 390, height: 'auto'}); for (const t of ['Emma', 'Dune']) write_html({node: home.id, html: `<p>$${t}</p>`}); return home.id\"}",
+        spec("script", "Run JavaScript that calls the other tools as functions, for loops, bulk changes and edits that need the ids of earlier ones. One save and one undo step; if it throws, nothing is saved. Calls take the tool's arguments without canvas and return data: edits give {id, ids, notes}; find_nodes a list of {id, name, text, artboard}; get_tree a node {id, kind, name, text, component, x, y, width, height, children}, or a list of artboards without node; get_canvas {name, artboards, components, css}; get_html a string. undo, redo, export, screenshot and create_canvas are not available. To add many layers, build the HTML in the loop and call write_html once, which is much faster. return a value to see it.",
+            "$CANVAS,\"code\":{\"type\":\"string\",\"description\":\"const home = create_artboard({name: 'Home', width: 390, height: 'auto'}); write_html({node: home.id, html: ['Emma', 'Dune'].map(t => `<p>$${t}</p>`).join('')}); return home.id\"}",
             "$c,\"code\"", false),
         spec("find_nodes", "Find nodes whose text or name contains a string, or whose CSS contains one (for example a color).",
             "$CANVAS,\"text\":{\"type\":\"string\"},\"style\":{\"type\":\"string\",\"description\":\"Matched against 'name: value'.\"}", c, true),
@@ -493,7 +493,8 @@ priv fn note_kept(d: Doc, kept: Vec<u64>, mut out: str) {
 }
 
 /// Applies an editing tool to `d`. Returns the nodes touched and text for the reply.
-priv fn edit(name: str, a: std.json.Value, mut d: Doc, p: Place, mut fs: Fonts) -> (Vec<u64>, str) needs { std.sys.Fs } fails { EditError } {
+/// `outline` adds the new layers with their boxes, which means laying out the whole artboard.
+priv fn edit(name: str, a: std.json.Value, outline: bool, mut d: Doc, p: Place, mut fs: Fonts) -> (Vec<u64>, str) needs { std.sys.Fs } fails { EditError } {
     let out = ""
     let touched: Vec<u64> = []
     if name == "create_artboard" {
@@ -555,10 +556,12 @@ priv fn edit(name: str, a: std.json.Value, mut d: Doc, p: Place, mut fs: Fonts) 
         if ids.is_empty() { touched.push(target) }
         for n in notes { out.push("note: $n\n") }
         note_unknown(d, props, mut out)
-        let b = build(d, [d.artboard(target)], p.dir, mut fs)
-        let o = origin(d, b.l, target)
-        let board = b.l.boxes[d.artboard(target)]
-        for k in ids { tree_line(d, b.l, k, 0, 3, o.x - board.x, o.y - board.y, mut out) }
+        if outline {
+            let b = build(d, [d.artboard(target)], p.dir, mut fs)
+            let o = origin(d, b.l, target)
+            let board = b.l.boxes[d.artboard(target)]
+            for k in ids { tree_line(d, b.l, k, 0, 3, o.x - board.x, o.y - board.y, mut out) }
+        }
     } else if name == "update_styles" {
         let added: Vec<Prop> = []
         for u in updates(a)? {
@@ -629,8 +632,10 @@ priv fn edit(name: str, a: std.json.Value, mut d: Doc, p: Place, mut fs: Fonts) 
             if to == 0 { set_prop(mut d.nodes[new].styles, "left", "${round(x)}px") }
             out.push("n$id copied to n$new\n")
             need_no_loops(d)?
-            let b = build(d, [d.artboard(new)], p.dir, mut fs)
-            tree_line(d, b.l, new, 0, 4, 0.0 - b.l.boxes[new].x, 0.0 - b.l.boxes[new].y, mut out)
+            if outline {
+                let b = build(d, [d.artboard(new)], p.dir, mut fs)
+                tree_line(d, b.l, new, 0, 4, 0.0 - b.l.boxes[new].x, 0.0 - b.l.boxes[new].y, mut out)
+            }
             touched.push(new)
         }
     } else if name == "delete_nodes" {
@@ -762,7 +767,7 @@ pub fn call_tool(name: str, a: std.json.Value, home: str, mut fs: Fonts) -> Repl
             // With nothing shared, an edit cannot change another artboard.
             let old: Option<Doc> = if d.shares() { .Some(d.clone()) } else { .None }
             let (touched, said, changed) = if name == "script" { script(need_str(a, "code")?, SCRIPT_MS, mut d, p, mut fs)? } else {
-                let (ids, said) = edit(name, a, mut d, p, mut fs)?
+                let (ids, said) = edit(name, a, true, mut d, p, mut fs)?
                 (move ids, move said, true)
             }
             // A script that only looked must not cost an undo step.

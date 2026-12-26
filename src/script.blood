@@ -124,7 +124,7 @@ priv fn look(name: str, a: std.json.Value, mut s: Session) -> ps.Value needs { s
 priv fn change(name: str, a: std.json.Value, mut s: Session) -> ps.Value needs { std.sys.Fs } fails { EditError } {
     // the script may catch the failure and go on, so half an edit must not stay
     let was = s.d.clone()
-    let (ids, said) = edit(name, a, mut s.d, s.p, mut s.fs) catch {
+    let (ids, said) = edit(name, a, false, mut s.d, s.p, mut s.fs) catch {
         EditError { message } => { s.d = move was; fail bad(message) }
     }
     s.changed = true
