@@ -47,7 +47,7 @@ priv fn send(mut session: mcp.Session) needs { std.sys.Stdio } fails { std.sys.I
     }
 }
 
-priv fn answer(call: mcp.Tool.Call, home: str, mut fs: Fonts) -> mcp.Tool.Result needs { std.tasks.Tasks, std.sys.Fs } {
+priv fn answer(call: mcp.Tool.Call, home: str, mut fs: Fonts) -> mcp.Tool.Result needs { std.tasks.Tasks, std.sys.Clock, std.sys.Fs } {
     let raw = if call.arguments_raw.trim().is_empty() { "{}" } else { call.arguments_raw.clone() }
     try {
         let r = call_tool(call.name, std.json.Value.parse(raw)?, home, mut fs)?
@@ -61,7 +61,7 @@ priv fn answer(call: mcp.Tool.Call, home: str, mut fs: Fonts) -> mcp.Tool.Result
     }
 }
 
-priv fn serve(home: str, mut fs: Fonts) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Stdio } fails { mcp.Error, std.sys.IoError } {
+priv fn serve(home: str, mut fs: Fonts) needs { std.tasks.Tasks, std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { mcp.Error, std.sys.IoError } {
     let tools: Vec<mcp.Tool> = []
     for t in tool_specs() {
         let tool = mcp.Tool.new(t.name.clone(), t.about.clone(), mcp.Schema.parse(t.schema)?)
@@ -108,7 +108,7 @@ priv fn absolute(path: str) -> str needs { std.sys.Env } {
     if path.starts_with("/") { path.clone() } else { std.path.join(std.sys.Env.var("PWD") ?? "/", path) }
 }
 
-priv fn run(args: Vec<str>) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Stdio, std.sys.Env } fails { EditError, std.sys.IoError, std.json.Bad, mcp.Error } {
+priv fn run(args: Vec<str>) needs { std.tasks.Tasks, std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.sys.Env } fails { EditError, std.sys.IoError, std.json.Bad, mcp.Error } {
     let home = home_dir()
     let cmd = if args.is_empty() { "help" } else { args[0].clone() }
     if cmd == "mcp" { let fs = open_fonts()?; serve(home, mut fs)?; return }
@@ -144,7 +144,7 @@ priv fn run(args: Vec<str>) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Stdio, 
     if cmd != "help" && cmd != "--help" && cmd != "-h" { fail EditError { message: "unknown command: ${std.text.join(args, " ")}" } }
 }
 
-pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } {
+pub fn main() -> u8 needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.sys.Env } {
     try {
         provide { std.tasks.PoolTasks } { run(std.os.args())? }
         0

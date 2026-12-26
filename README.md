@@ -20,7 +20,7 @@ Easel is written in [Blood](https://blood-lang.org) and does its own layout and 
 
 ### Install
 
-You need [Blood](https://blood-lang.org) 0.0.22 and Clang.
+You need [Blood](https://blood-lang.org) 0.0.23 and Clang.
 
 ```sh
 ./install.sh
@@ -53,7 +53,7 @@ The server sends the agent its own instructions, so you do not need to explain t
 | For | Tools |
 | --- | --- |
 | Canvases and screens | `create_canvas` `list_canvases` `get_canvas` `create_artboard` |
-| Drawing and editing | `write_html` `update_styles` `set_text` `rename_nodes` `move_nodes` `duplicate_nodes` `delete_nodes` `batch` |
+| Drawing and editing | `write_html` `update_styles` `set_text` `rename_nodes` `move_nodes` `duplicate_nodes` `delete_nodes` `script` |
 | Shared styles and components | `set_styles` `define_component` `detach_component` |
 | Checking | `screenshot` `get_tree` `find_nodes` `list_fonts` |
 | Handing over | `export` `get_html` |
@@ -92,6 +92,26 @@ Each canvas has its own CSS variables, classes and components. Agents set variab
 - If you delete an original that still has copies, Easel keeps it off the artboards so that you can still edit it.
 - `get_html` can return JSX with a function for each component.
 
+### Scripts
+
+An agent can change a lot at once by writing JavaScript for the `script` tool. The other tools become functions, and each call returns data that the next one can use:
+
+```js
+const home = create_artboard({ name: "Books", width: 390, height: "auto" })
+for (const title of ["Emma", "Beloved", "Dune"])
+  write_html({ node: home.id, html: `<p style="padding:16px;color:#1e3a8a">${title}</p>` })
+
+const blue = find_nodes({ style: "#1e3a8a" })
+update_styles({ updates: [{ nodes: blue.map(n => n.id), styles: { color: "#b91c1c" } }] })
+```
+
+- A script is saved once and undone in one step. If it throws an error, nothing is saved.
+- It works on one canvas and is stopped after five seconds or 64 MB of memory.
+- It can use the editing tools, `find_nodes`, `get_tree`, `get_canvas` and `get_html`.
+- It has no access to files, the network or other programs, except that images named in its HTML are copied into the canvas as usual.
+
+[PsychoScript](https://github.com/anomalyco/psychoscript) runs the scripts inside Easel, so you do not need Node.
+
 ### Where your work is saved
 
 Canvases are in `~/Documents/Easel`. Set `EASEL_HOME` to keep them somewhere else. Each canvas is a folder holding a JSON file, its images and the last 200 undo steps. Several agents can edit the same canvas at once.
@@ -116,9 +136,12 @@ blood test
 | Files in `src/` | What they do |
 | --- | --- |
 | `main` `tools` `store` | Command line and MCP server, the tools, saving and undo |
+| `script` | The JavaScript tool |
 | `markup` `doc` `shared` | HTML parsing, the layer tree, shared styles and components |
 | `css` `style` `text` `font` `layout` | CSS values, computed styles, line breaking, fonts, layout |
 | `scene` `geom` `svg` | The list of drawing operations that every export format uses |
 | `raster` `png` `pdf` `svgout` | Writing images, PDFs and SVGs |
+
+`vendor/psychoscript` is a copy of PsychoScript, under the [MIT License](vendor/psychoscript/LICENSE). [VENDORED.md](vendor/psychoscript/VENDORED.md) says how to update it.
 
 The Inter fonts in `fonts/` are under the [SIL Open Font License](fonts/OFL.txt).

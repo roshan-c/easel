@@ -8,7 +8,7 @@ out="$(mktemp -d)"
 trap 'rm -rf "$out"' EXIT
 # generic: the default needs a pi 5 or newer
 BLOOD_CC="$PWD/tools/zig-link" BLOOD_CPU=generic \
-  blood build --release --target aarch64-unknown-linux-gnu -o "$out/easel"
+  blood build --release easel.main --target aarch64-unknown-linux-gnu -o "$out/easel"
 ssh "$host" 'mkdir -p ~/.easel/bin ~/.easel/fonts'
 scp -q fonts/* "$host:.easel/fonts/"
 scp -q "$out/easel" "$host:.easel/bin/easel.new"
