@@ -1,0 +1,281 @@
+/// The script tool: JavaScript that edits one canvas through the same code as the other tools.
+/// PsychoScript runs it, and a script can reach nothing but the functions given to it here.
+namespace easel
+
+/// Other agents wait for the canvas while a script runs, so it cannot take long.
+const SCRIPT_MS: u64 = 5000
+
+const LOOKS: [str; 4] = ["find_nodes", "get_tree", "get_canvas", "get_html"]
+
+priv struct Session { d: Doc, fs: Fonts, p: Place, touched: Vec<u64>, notes: Vec<str>, changed: bool }
+
+priv fn js_object(move pairs: Vec<(str, ps.Value)>) -> ps.Value {
+    let keys: Vec<str> = []
+    let values: Vec<ps.Value> = []
+    for q in move pairs { keys.push(q.0.clone()); values.push(q.1.clone()) }
+    ps.Value.Object { keys, values }
+}
+
+priv fn js_strs(list: Vec<str>) -> ps.Value {
+    let items: Vec<ps.Value> = []
+    for s in list { items.push(ps.str(s)) }
+    ps.Value.Array { items }
+}
+
+/// 20 rather than 20.0, which would otherwise end up in texts and CSS.
+priv fn js_number(v: f64) -> str {
+    if !v.is_finite() { return "null" }
+    if v == v.round() && v.abs() < 1e15 { "${v.to_i64()}" } else { std.json.encode(v) }
+}
+
+/// Writes a script's value as JSON, the way JSON.stringify would except that sets become lists and errors their message.
+priv fn js_json(v: ps.Value, mut out: str) {
+    match v {
+        .Bool { value } => out.push("$value"),
+        .Number { value } => out.push(js_number(value)),
+        .Str { value, .. } => out.push(std.json.encode(value)),
+        .Array { items } | .Set { items } => {
+            out.push("[")
+            for i in 0..items.len() {
+                if i > 0 { out.push(",") }
+                js_json(items[i], mut out)
+            }
+            out.push("]")
+        }
+        .Object { keys, values } => {
+            out.push("{")
+            let first = true
+            for i in 0..keys.len() {
+                if values[i] is .Undefined | .Function { continue }
+                if !first { out.push(",") }
+                first = false
+                out.push("${std.json.encode(keys[i])}:")
+                js_json(values[i], mut out)
+            }
+            out.push("}")
+        }
+        .Labeled { value, .. } => js_json(value, mut out),
+        .Error { name, message, .. } => out.push(std.json.encode("$name: $message")),
+        .Map { .. } | .Bytes { .. } => out.push("{}"),
+        _ => out.push("null"),
+    }
+}
+
+/// A node and what is inside it. `ox` and `oy` are its parent's position on the artboard.
+priv fn js_tree(d: Doc, l: Layout, id: u64, depth: u64, ox: f64, oy: f64) -> ps.Value {
+    let n: view Node = d.nodes[id]
+    let b = l.boxes[id]
+    let kind = match n.kind { .Frame => n.tag.clone(), .Text => "text", .Image => "img", .Svg => "svg" }
+    let pairs: Vec<(str, ps.Value)> = [
+        ("id", ps.str("n$id")), ("kind", ps.str(kind)), ("name", ps.str(n.name)), ("text", ps.str(n.text())),
+        ("component", ps.str(if n.of.is_empty() { n.component.clone() } else { n.of.clone() })),
+        ("x", ps.num((ox + b.x).round())), ("y", ps.num((oy + b.y).round())), ("width", ps.num(b.w.round())), ("height", ps.num(b.h.round())),
+    ]
+    let kids: Vec<ps.Value> = []
+    if depth > 0 { for k in n.kids { kids.push(js_tree(d, l, k, depth - 1, ox + b.x, oy + b.y)) } }
+    pairs.push(("children", ps.Value.Array { items: kids }))
+    js_object(move pairs)
+}
+
+priv fn look(name: str, a: std.json.Value, mut s: Session) -> ps.Value needs { std.sys.Fs } fails { EditError } {
+    if name == "find_nodes" {
+        let items: Vec<ps.Value> = []
+        for i in matches(s.d, a)? {
+            let n: view Node = s.d.nodes[i]
+            items.push(js_object([("id", ps.str("n$i")), ("name", ps.str(n.label())), ("text", ps.str(n.text())), ("artboard", ps.str("n${s.d.artboard(i)}"))]))
+        }
+        return ps.Value.Array { items }
+    }
+    if name == "get_html" {
+        let id = s.d.find(need_str(a, "node")?)?
+        let ids: u64 = if (arg_str(a, "ids") ?? "false") == "true" { s.d.nodes.len() } else { 0 }
+        return ps.str(html_text(s.d, id, (arg_str(a, "format") ?? "html") == "jsx", ids))
+    }
+    let id = s.d.find(arg_str(a, "node") ?? "root")?
+    let whole = id == 0 || name == "get_canvas"
+    let boards: Vec<u64> = if whole { s.d.nodes[0].kids.clone() } else { [s.d.artboard(id)] }
+    let b = build(s.d, boards, s.p.dir, mut s.fs)
+    let depth: u64 = if name == "get_canvas" { 0 } else { (arg_num(a, "depth") ?? 1000.0).max(0.0).to_u64() }
+    if !whole {
+        // an artboard's own spot on the canvas is left out, so x and y count from its corner
+        let o = origin(s.d, b.l, id)
+        let q = b.l.boxes[id]
+        let r = b.l.boxes[boards[0]]
+        return js_tree(s.d, b.l, id, depth, o.x - q.x - r.x, o.y - q.y - r.y)
+    }
+    let items: Vec<ps.Value> = []
+    for k in boards {
+        let q = b.l.boxes[k]
+        items.push(if name == "get_canvas" {
+            js_object([("id", ps.str("n$k")), ("name", ps.str(s.d.nodes[k].label())), ("x", ps.num(q.x.round())), ("y", ps.num(q.y.round())),
+                ("width", ps.num(q.w.round())), ("height", ps.num(q.h.round()))])
+        } else { js_tree(s.d, b.l, k, depth, 0.0 - q.x, 0.0 - q.y) })
+    }
+    if name == "get_tree" { return ps.Value.Array { items } }
+    let comps: Vec<ps.Value> = []
+    for i in 1..s.d.nodes.len() {
+        if s.d.nodes[i].component.is_empty() || !s.d.exists(i) { continue }
+        comps.push(js_object([("id", ps.str("n$i")), ("name", ps.str(s.d.nodes[i].component)), ("parts", js_strs(s.d.prop_names(i)))]))
+    }
+    js_object([("name", ps.str(s.d.name)), ("artboards", ps.Value.Array { items }), ("components", ps.Value.Array { items: comps }),
+        ("css", ps.str(sheet_css(s.d.vars, s.d.classes)))])
+}
+
+priv fn change(name: str, a: std.json.Value, mut s: Session) -> ps.Value needs { std.sys.Fs } fails { EditError } {
+    // the script may catch the failure and go on, so half an edit must not stay
+    let was = s.d.clone()
+    let (ids, said) = edit(name, a, false, mut s.d, s.p, mut s.fs) catch {
+        EditError { message } => { s.d = move was; fail bad(message) }
+    }
+    s.changed = true
+    let names: Vec<str> = []
+    for id in ids {
+        s.touched.push(id)
+        names.push("n$id")
+    }
+    let notes: Vec<str> = []
+    for line in said.split("\n") {
+        if !line.starts_with("note: ") && !line.starts_with("ignored CSS: ") { continue }
+        notes.push(line.clone())
+        if !s.notes.contains(line) { s.notes.push(line.clone()) }
+    }
+    let first = if names.is_empty() { ps.Value.Null } else { ps.str(names[0]) }
+    js_object([("id", move first), ("ids", js_strs(names)), ("notes", js_strs(notes))])
+}
+
+priv fn step(name: str, args: Vec<ps.Value>, mut s: Session) -> ps.Value needs { std.sys.Fs } fails { EditError, std.json.Bad } {
+    let raw = ""
+    if args.is_empty() { raw = "{}" } else { js_json(args[0], mut raw) }
+    let a = std.json.Value.parse(raw)?
+    if arg_str(a, "canvas") is .Some(c) { if slug(c) != s.p.name { fail bad("a script works on one canvas, ${s.p.name}") } }
+    if is_edit(name) { change(name, a, mut s)? } else { look(name, a, mut s)? }
+}
+
+priv layer CanvasHost(state: view std.sync.Shared<std.sync.Mutex<Session>>): ps.Host needs { std.sys.Fs } {
+    fn call(name: str, args: Vec<ps.Value>) -> ps.Return {
+        std.sync.Shared.with_mutex(state, |mut s: Session| -> ps.Return {
+            try { ps.Return.Value { value: step(name, args, mut s)? } } catch {
+                EditError { message } => ps.Return.Fail { failure: ps.failure("EaselError", "$name: $message") },
+                std.json.Bad { .. } => ps.Return.Fail { failure: ps.failure("EaselError", "$name: the arguments cannot be read") },
+            }
+        })
+    }
+    fn decide(_d: ps.Decision) -> ps.Verdict { ps.Verdict.Allow }
+    fn derive(_d: ps.Derivation) -> ps.Derived { ps.Derived.Allow }
+    fn resolve(ns: str, _path: Vec<str>) -> ps.Resolved { ps.Resolved.Missing { failure: ps.failure("NotFound", "$ns is not available in a script") } }
+    fn module(name: str) -> ps.ModuleSource { ps.ModuleSource.Missing { failure: ps.failure("ModuleNotFound", "a script cannot import $name") } }
+    fn fetch(_r: ps.FetchRequest) -> ps.FetchResponse { ps.FetchResponse.Unhandled }
+}
+
+/// Runs `code` on `d`. Returns the nodes touched, text for the reply, and whether anything was edited.
+/// When it fails, `d` is not worth saving.
+priv fn script(code: str, ms: u64, mut d: Doc, p: Place, mut fs: Fonts) -> (Vec<u64>, str, bool) needs { std.sys.Fs, std.sys.Clock } fails { EditError } {
+    let spec = ps.run_spec_default()
+    spec.limits.timeout_ms = .Some(ms)
+    spec.limits.max_heap_bytes = .Some(64 * 1024 * 1024)
+    for e in EDITS { spec.globals.push(.HostFn { name: e.clone() }) }
+    for e in LOOKS { spec.globals.push(.HostFn { name: e.clone() }) }
+    // fonts are large, so they are lent to the session and taken back rather than copied
+    let lent = std.mem.replace(mut fs, Fonts { faces: [], loaded: [], dirs: [], scanned: false, picks: Map.new() })
+    let state = std.sync.Shared.new_mutex(Session { d: d.clone(), fs: move lent, p: p.clone(), touched: [], notes: [], changed: false })
+    defer std.sync.Shared.release_mutex(move state)
+    let o = provide { CanvasHost(state), ps.InternalSecrets } { ps.run_pure(spec, ps.Script { name: "script", code: code.clone() }) }
+    let touched: Vec<u64> = []
+    let changed = false
+    let out = ""
+    for l in o.logs { out.push("log: $l\n") }
+    std.sync.Shared.with_mutex(state, |mut s: Session| {
+        std.mem.swap(mut fs, mut s.fs)
+        std.mem.swap(mut d, mut s.d)
+        std.mem.swap(mut touched, mut s.touched)
+        changed = s.changed
+        for n in s.notes { out.push("$n\n") }
+    })
+    match o.result {
+        .Failed { error } => fail bad("${out}${error.message}\nnothing was saved"),
+        .Done { value } => {
+            if !(value is .Undefined) {
+                out.push("result: ")
+                js_json(value, mut out)
+                out.push("\n")
+            }
+        }
+    }
+    if out.is_empty() && touched.is_empty() { out.push("done\n") }
+    (move touched, move out, changed)
+}
+
+/// Runs a script on canvas "app".
+priv fn run_js(home: str, mut fs: Fonts, code: str) -> str needs { std.sys.Fs, std.sys.Env, std.tasks.Tasks, std.sys.Clock } fails { EditError, std.json.Bad } {
+    ask(home, mut fs, "script", "{\"canvas\":\"app\",\"code\":${std.json.encode(code)}}")?.text
+}
+
+/// The message of a script that has to fail.
+priv fn js_error(home: str, mut fs: Fonts, code: str) -> str needs { std.sys.Fs, std.sys.Env, std.tasks.Tasks, std.sys.Clock } fails { std.json.Bad } {
+    try { let _ = run_js(home, mut fs, code)?; "it did not fail" } catch { EditError { message } => message.clone(), _ => ? }
+}
+
+test "script: ids carry on, reads are data, and it is one undo step" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let t = std.test.TempDir.with_prefix("easel")?
+        defer std.test.TempDir.close_quiet(move t)
+        let home = t.path()
+        let fs = Fonts.open("fonts", [])?
+        let _ = ask(home, mut fs, "create_canvas", "{\"name\":\"App\"}")?
+        let _ = on_app(home, mut fs, "create_artboard", "'name':'First','width':200,'height':100")?
+        let r = run_js(home, mut fs, """
+            const b = create_artboard({name: "Two", width: 200, height: 300})
+            for (const t of ["one", "two"]) write_html({node: b.id, html: `<p style="height:20px;color:red;filter:blur(1px)">$${t}</p>`})
+            const hits = find_nodes({style: "color: red"})
+            update_styles({updates: [{nodes: hits.map(h => h.id), styles: {color: "blue"}}]})
+            const tree = get_tree({node: b.id})
+            return [hits.map(h => h.text + h.artboard), tree.children.map(c => c.y), get_tree({node: hits[1].id}).y, get_canvas().artboards.map(a => a.name), NaN]
+            """)?
+        assert r.contains("result: [[\"onen2\",\"twon2\"],[0,20],20,[\"First\",\"Two\"],null]")
+        assert r.contains("ignored CSS: filter")
+        assert ask(home, mut fs, "find_nodes", "{\"canvas\":\"app\",\"style\":\"blue\"}")?.text.contains("n4")
+        // Numbers reach texts and CSS as they were written.
+        let _ = run_js(home, mut fs, "set_text({updates: [{node: 'n3', text: 5}]}); update_styles({updates: [{nodes: ['n3'], styles: {fontWeight: 600, opacity: 0.5}}]})")?
+        let html = on_app(home, mut fs, "get_html", "'node':'n3'")?
+        assert html.contains(">5<") && html.contains("font-weight: 600;") && html.contains("opacity: 0.5")
+        let _ = on_app(home, mut fs, "undo", "")?
+
+        // Only looking leaves the history alone, so this undo takes back the first script.
+        assert run_js(home, mut fs, "return find_nodes({text: 'two'}).length")?.contains("result: 2")
+        let _ = on_app(home, mut fs, "undo", "")?
+        let left = on_app(home, mut fs, "get_canvas", "")?
+        assert left.contains("First") && !left.contains("Two")
+    }
+}
+
+test "script: a failure saves nothing, and a caught one leaves no half edit" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let t = std.test.TempDir.with_prefix("easel")?
+        defer std.test.TempDir.close_quiet(move t)
+        let home = t.path()
+        let fs = Fonts.open("fonts", [])?
+        let _ = ask(home, mut fs, "create_canvas", "{\"name\":\"App\"}")?
+        let _ = on_app(home, mut fs, "create_artboard", "'name':'One','width':200,'height':300")?
+        let _ = on_app(home, mut fs, "write_html", "'node':'n1','html':'<p>A</p><p>B</p>'")?
+        let was = on_app(home, mut fs, "get_html", "'node':'n1','ids':true")?
+        let e = js_error(home, mut fs, "delete_nodes({nodes: ['n2']})\nset_text({updates: [{node: 'n99', text: 'x'}]})")?
+        assert e.contains("no node \"n99\"") && e.contains("script:2") && e.contains("nothing was saved")
+        assert js_error(home, mut fs, "delete_nodes({canvas: 'other', nodes: ['n2']})")?.contains("one canvas")
+        assert js_error(home, mut fs, "return require('fs').readFileSync('/etc/hosts')")?.contains("fs")
+        assert on_app(home, mut fs, "get_html", "'node':'n1','ids':true")? == was
+        // The first update of the failed call is taken back too.
+        let _ = run_js(home, mut fs, "try { set_text({updates: [{node: 'n2', text: 'half'}, {node: 'n99', text: 'x'}]}) } catch {}\nset_text({updates: [{node: 'n3', text: 'C'}]})")?
+        let now = on_app(home, mut fs, "get_tree", "")?
+        assert now.contains("\"A\"") && now.contains("\"C\"") && !now.contains("half")
+    }
+}
+
+test "script: a loop that never ends is stopped" {
+    provide { std.sys.Host } {
+        let fs = Fonts.open("fonts", [])?
+        let d = Doc.new("App")
+        let r: Result<(Vec<u64>, str, bool), EditError> = try script("while (true) {}", 50, mut d, Place { dir: "/nowhere", name: "app" }, mut fs)
+        assert r is .Err(_)
+        assert !fs.faces.is_empty()
+    }
+}
